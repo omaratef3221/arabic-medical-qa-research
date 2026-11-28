@@ -70,6 +70,15 @@ export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export TOKENIZERS_PARALLELISM=false
 export R2_ENV_NAME=medical_llm
 
+# medical_llm must not be modified (the published results depend on it), but
+# ALLaM-7B ships a SentencePiece-only tokenizer. `sentencepiece` is therefore
+# installed into a throw-away directory on scratch and put on PYTHONPATH.
+mkdir -p "$R2_SCRATCH/pylibs"
+pip install --quiet --no-deps --no-cache-dir --target "$R2_SCRATCH/pylibs" sentencepiece \
+    || { echo "FATAL: could not install sentencepiece to scratch"; exit 1; }
+export PYTHONPATH="$R2_SCRATCH/pylibs${PYTHONPATH:+:$PYTHONPATH}"
+python -c "import sentencepiece, google.protobuf; print('sentencepiece', sentencepiece.__version__, '| protobuf', google.protobuf.__version__)"
+
 echo "============================================"
 echo "Job ID      : $SLURM_JOB_ID"
 echo "Node        : $SLURMD_NODENAME"

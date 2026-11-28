@@ -12,7 +12,7 @@ import time
 GIB = 1024 ** 3
 
 _PACKAGES = ["torch", "transformers", "peft", "trl", "bitsandbytes", "accelerate",
-             "datasets", "tokenizers", "huggingface_hub", "wandb", "safetensors",
+             "datasets", "tokenizers", "sentencepiece", "huggingface_hub", "wandb", "safetensors",
              "gptqmodel", "llmcompressor"]
 
 

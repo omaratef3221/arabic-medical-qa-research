@@ -23,6 +23,14 @@ class ModelSpec:
     # Letter variants to try, in order, when resolving answer-token IDs.
     # Each must encode to exactly ONE token for the resolution to be accepted.
     answer_letter_variants: tuple = ("{letter}", " {letter}")
+    # How the answer-letter token ids are resolved:
+    #   "standalone" - encode the bare letter (the July models; BPE tokenizers,
+    #                  where the bare letter is also the token after a newline)
+    #   "in_context" - encode "### Answer:\n" + letter and take the last token,
+    #                  i.e. exactly the token the model sees at that position in
+    #                  training. Required for SentencePiece tokenizers, where
+    #                  the bare letter encodes to the space-prefixed piece.
+    answer_token_resolution: str = "standalone"
     # Optional rename of the default all-linear LoRA targets for architectures
     # that name their projections differently, e.g. {"q_proj": "query"}.
     lora_target_map: dict | None = None
@@ -107,11 +115,15 @@ _register(ModelSpec(
     hf_id="humain-ai/ALLaM-7B-Instruct-preview",
     short_name="allam-7b-instruct-preview",
     is_chat=True,
+    answer_token_resolution="in_context",
     trust_remote_code=False,
     notes=(
         "LlamaForCausalLM (model_type=llama, 32 layers, hidden 4096, vocab "
         "64000, bf16). Ships a chat template; no pad token -> pad=eos. "
-        "Standard q/k/v/o + gate/up/down projection names."
+        "Standard q/k/v/o + gate/up/down projection names. SentencePiece "
+        "tokenizer (tokenizer.model only, no tokenizer.json): needs the "
+        "`sentencepiece` package, and the bare letter 'A' encodes to the "
+        "space-prefixed piece, so answer tokens are resolved in context."
     ),
 ))
 
@@ -119,6 +131,7 @@ _register(ModelSpec(
     hf_id="FreedomIntelligence/AceGPT-v2-8B-Chat",
     short_name="acegpt-v2-8b-chat",
     is_chat=True,
+    answer_token_resolution="in_context",
     trust_remote_code=False,
     notes=(
         "LlamaForCausalLM (Llama-3 8B base, vocab 128256, weights stored "
@@ -133,6 +146,7 @@ _register(ModelSpec(
     hf_id="CohereLabs/aya-expanse-8b",
     short_name="aya-expanse-8b",
     is_chat=True,
+    answer_token_resolution="in_context",
     trust_remote_code=False,
     pad_token_strategy="native",
     notes=(
@@ -146,6 +160,7 @@ _register(ModelSpec(
     hf_id="CohereLabs/c4ai-command-r7b-arabic-02-2025",
     short_name="command-r7b-arabic",
     is_chat=True,
+    answer_token_resolution="in_context",
     trust_remote_code=False,
     pad_token_strategy="native",
     notes=(
@@ -159,6 +174,7 @@ _register(ModelSpec(
     hf_id="QCRI/Fanar-2-27B-Instruct",
     short_name="fanar-2-27b-instruct",
     is_chat=True,
+    answer_token_resolution="in_context",
     trust_remote_code=False,
     attn_implementation="eager",
     pad_token_strategy="native",
@@ -173,6 +189,7 @@ _register(ModelSpec(
     hf_id="FreedomIntelligence/AceGPT-v2-32B-Chat",
     short_name="acegpt-v2-32b-chat",
     is_chat=True,
+    answer_token_resolution="in_context",
     trust_remote_code=False,
     pad_token_strategy="native",
     notes=(
@@ -237,7 +254,25 @@ def resolve_answer_token_ids(tokenizer, spec: ModelSpec | None = None) -> dict[s
     token_ids: dict[str, int] = {}
     resolved_variant: dict[str, str] = {}
 
-    for letter in letters:
+    in_context = bool(spec) and spec.answer_token_resolution == "in_context"
+    if in_context:
+        prefix_text = "### Answer:\n"
+        prefix = tokenizer.encode(prefix_text, add_special_tokens=False)
+        for letter in letters:
+            full = tokenizer.encode(prefix_text + letter, add_special_tokens=False)
+            if full[:len(prefix)] != prefix or len(full) != len(prefix) + 1:
+                raise ValueError(
+                    f"Answer letter {letter!r} is not a single token after the prompt for "
+                    f"tokenizer {tokenizer.name_or_path!r}: prefix={prefix}, with letter={full}."
+                )
+            token_ids[letter] = full[-1]
+            resolved_variant[letter] = "in-context (after '### Answer:\\n')"
+        standalone = {l: tokenizer.encode(l, add_special_tokens=False) for l in letters}
+        same = all(v == [token_ids[l]] for l, v in standalone.items())
+        print(f"Answer tokens resolved in context; bare-letter encoding "
+              f"{'gives the same ids' if same else 'DIFFERS: ' + str(standalone)}")
+
+    for letter in ([] if in_context else letters):
         for template in variants:
             text = template.format(letter=letter)
             ids = tokenizer.encode(text, add_special_tokens=False)
@@ -271,7 +306,8 @@ def resolve_answer_token_ids(tokenizer, spec: ModelSpec | None = None) -> dict[s
         import wandb
         if wandb.run is not None:
             wandb.config.update(
-                {f"answer_token_id_{l}": token_ids[l] for l in letters},
+                {**{f"answer_token_id_{l}": token_ids[l] for l in letters},
+                 "answer_token_resolution": "in_context" if in_context else "standalone"},
                 allow_val_change=True,
             )
     except ImportError:
