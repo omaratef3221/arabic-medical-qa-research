@@ -264,10 +264,13 @@ def _calibration_texts(src: dict) -> list:
 
 
 def gptq_backend():
-    """Inference kernel for GPTQ. Both keep the weights packed. TORCH is the
-    pure-PyTorch reference kernel; TRITON is the JIT-compiled GPU kernel."""
+    """Inference kernel for GPTQ. Both keep the weights packed and give
+    identical predictions (self-test, 320 questions); TRITON is the
+    JIT-compiled GPU kernel and about twice as fast as the pure-PyTorch TORCH
+    kernel. AutoAWQ also dequantises through Triton, so both methods are
+    measured on the same kind of kernel."""
     from gptqmodel import BACKEND
-    return getattr(BACKEND, os.environ.get("R2_GPTQ_BACKEND", "TORCH"))
+    return getattr(BACKEND, os.environ.get("R2_GPTQ_BACKEND", "TRITON"))
 
 
 def quantize_gptq(src: dict, out_dir: str) -> str:

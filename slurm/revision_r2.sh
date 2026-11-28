@@ -68,6 +68,7 @@ export XDG_CACHE_HOME="$R2_SCRATCH/cache"
 export PYTHONPYCACHEPREFIX="$R2_SCRATCH/pycache"
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export TOKENIZERS_PARALLELISM=false
+export PYTHONUNBUFFERED=1
 export R2_ENV_NAME=medical_llm
 
 # medical_llm must not be modified (the published results depend on it), but
