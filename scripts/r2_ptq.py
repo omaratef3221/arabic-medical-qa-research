@@ -174,6 +174,56 @@ def copy_base_tokenizer(model: str, target: str):
     print(f"[stage] base tokenizer files copied: {copied}")
 
 
+# Keys that transformers 5.x renames or adds when it re-saves a config. Any
+# other difference between the staged config and the base model's config is a
+# real architecture difference and stops the run.
+CONFIG_KEYS_REWRITTEN_BY_5X = {"_name_or_path", "dtype", "torch_dtype", "rope_parameters",
+                               "rope_theta", "layer_types", "tie_word_embeddings",
+                               "transformers_version", "architectures"}
+
+
+def restore_base_config(model: str, target: str):
+    """
+    Replace the staged checkpoint's config.json with the base model's ORIGINAL
+    config.json (weights are not touched).
+
+    transformers 5.x saves `rope_parameters: {rope_theta: ...}` instead of
+    `rope_theta`. The transformers 4.51 of the quantization env ignores the
+    new key and silently falls back to its default (10000; Qwen2.5 uses 1e6),
+    which changes the positional encoding: the merged Qwen checkpoint scored
+    55.74% instead of 59.90% (job 15391, caught by the bf16 reference check).
+    LoRA merging and full fine-tuning do not change the architecture, so the
+    base config describes the staged weights exactly; this is asserted.
+    """
+    import json
+    from huggingface_hub import snapshot_download
+    snap = snapshot_download(repo_id=model, allow_patterns=["config.json"])
+    base_path, staged_path = os.path.join(snap, "config.json"), os.path.join(target, "config.json")
+    with open(base_path) as f:
+        base = json.load(f)
+    with open(staged_path) as f:
+        staged = json.load(f)
+    one_sided = sorted(k for k in set(base) ^ set(staged) if k not in CONFIG_KEYS_REWRITTEN_BY_5X)
+    if one_sided:
+        print(f"[stage] config keys present on one side only (5.x drops/adds defaults): "
+              f"{ {k: (staged.get(k), base.get(k)) for k in one_sided} }")
+    differing = sorted(k for k in set(base) & set(staged)
+                       if base[k] != staged[k] and k not in CONFIG_KEYS_REWRITTEN_BY_5X)
+    if differing:
+        raise RuntimeError(
+            f"STOP: the staged checkpoint's config differs from {model} in {differing}: "
+            f"{ {k: (staged.get(k), base.get(k)) for k in differing} }")
+    new_theta = (staged.get("rope_parameters") or {}).get("rope_theta")
+    if new_theta is not None and "rope_theta" in base:
+        assert float(new_theta) == float(base["rope_theta"]), (new_theta, base["rope_theta"])
+    if base.get("architectures") and staged.get("architectures"):
+        assert base["architectures"] == staged["architectures"], (base["architectures"], staged["architectures"])
+    shutil.copyfile(base_path, staged_path)
+    print(f"[stage] config.json restored from the base model (rope_theta={base.get('rope_theta')}, "
+          f"written by transformers {base.get('transformers_version')}; the 5.x copy is not "
+          f"readable correctly by transformers 4.51)")
+
+
 def stage_source(src: dict):
     """Materialise the source run as a plain bf16 HF checkpoint on scratch."""
     import torch
@@ -191,6 +241,7 @@ def stage_source(src: dict):
         model = AutoModelForCausalLM.from_pretrained(src["model"], **{dtype_kwarg(): torch.bfloat16})
         model.save_pretrained(target)
         copy_base_tokenizer(src["model"], target)
+        restore_base_config(src["model"], target)
         return target
     ckpt = common.resolve_checkpoint_dir(src["source_run"], "stage2")
     if ckpt is None:
@@ -206,6 +257,7 @@ def stage_source(src: dict):
         merged = PeftModel.from_pretrained(base, ckpt).merge_and_unload()
         merged.save_pretrained(target)
         copy_base_tokenizer(src["model"], target)
+        restore_base_config(src["model"], target)
         del merged, base
         torch.cuda.empty_cache()
     else:
@@ -214,6 +266,7 @@ def stage_source(src: dict):
                         ckpt.rstrip("/") + "/", target + "/"], check=True)
         stage_base_model(src["model"])
         copy_base_tokenizer(src["model"], target)
+        restore_base_config(src["model"], target)
     print(f"[stage] bf16 checkpoint ready: {target} ({du_gb(target):.1f} GB, "
           f"trust_remote_code={spec.trust_remote_code})")
     return target
