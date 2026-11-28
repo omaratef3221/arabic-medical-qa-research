@@ -43,7 +43,10 @@ def n_gpus() -> int:
 def reset_gpu_peaks():
     import torch
     for i in range(n_gpus()):
-        torch.cuda.reset_peak_memory_stats(i)
+        try:
+            torch.cuda.reset_peak_memory_stats(i)
+        except RuntimeError:
+            pass   # device not initialised yet in this process: nothing to reset
 
 
 def gpu_peaks(prefix: str) -> dict:
@@ -51,8 +54,11 @@ def gpu_peaks(prefix: str) -> dict:
     import torch
     out, alloc_total, reserved_total = {}, 0.0, 0.0
     for i in range(n_gpus()):
-        alloc = torch.cuda.max_memory_allocated(i) / GIB
-        reserved = torch.cuda.max_memory_reserved(i) / GIB
+        try:
+            alloc = torch.cuda.max_memory_allocated(i) / GIB
+            reserved = torch.cuda.max_memory_reserved(i) / GIB
+        except RuntimeError:
+            alloc = reserved = 0.0   # device never used by this process
         out[f"{prefix}_peak_mem_gib_gpu{i}"] = round(alloc, 3)
         out[f"{prefix}_peak_reserved_gib_gpu{i}"] = round(reserved, 3)
         alloc_total += alloc
