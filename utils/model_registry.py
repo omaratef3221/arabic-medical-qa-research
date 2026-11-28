@@ -150,9 +150,10 @@ _register(ModelSpec(
     trust_remote_code=False,
     pad_token_strategy="native",
     notes=(
-        "Gated. Expected CohereForCausalLM (model_type=cohere) with a native "
-        "<PAD> token - TO BE CONFIRMED from config.json once gated access "
-        "works (401 on 2026-11-28). The smoke test prints the facts."
+        "Gated (terms must be accepted on the model page). CohereForCausalLM "
+        "(model_type=cohere), 32 layers, 256k vocabulary, native <PAD> token "
+        "(id 0). Answer letters A-E are single tokens (ids 40-44) both bare "
+        "and after the prompt. Confirmed from config.json and the tokenizer."
     ),
 ))
 
@@ -164,9 +165,10 @@ _register(ModelSpec(
     trust_remote_code=False,
     pad_token_strategy="native",
     notes=(
-        "Gated. Expected Cohere2ForCausalLM (model_type=cohere2, sliding-"
-        "window attention) with a native <PAD> token - TO BE CONFIRMED from "
-        "config.json once gated access works (401 on 2026-11-28)."
+        "Gated (terms must be accepted on the model page). Cohere2ForCausalLM "
+        "(model_type=cohere2, sliding-window attention), 32 layers, 256k "
+        "vocabulary, native <PAD> token (id 0). Answer letters A-E are single "
+        "tokens (ids 40-44). Confirmed from config.json and the tokenizer."
     ),
 ))
 

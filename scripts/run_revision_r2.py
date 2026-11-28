@@ -11,7 +11,7 @@ Phases:
   smoke      50-question check of the four new 7-9B models (--no_wandb)
   silma      SILMA-9B full fine-tuning memory ladder (QLoRA only if all fail)
   newmodels  ALLaM-7B, AceGPT-v2-8B, Aya-Expanse-8B, Command-R7B-Arabic:
-             zero-shot + Stage-2 LoRA (one model per job: --only <short>)
+             zero-shot + Stage-2 LoRA (--only <short>[,<short>] restricts the models)
   large      Fanar-2-27B, AceGPT-v2-32B: feasibility + zero-shot evaluation
   ptq        post-training quantization (scripts/r2_ptq.py)
   report     analysis run `revision-r2-report` (scripts/r2_report.py)
@@ -293,7 +293,7 @@ def phase_smoke(args, results, failures):
         return
     for model in common.r2_smoke_models():
         short = short_name_for(model)
-        if args.only and args.only != short:
+        if not common.only_matches(args.only, short):
             continue
         out_dir = os.path.join(r2_scratch(), "outputs", f"smoke_{short}")
         cmd = [sys.executable, os.path.join(PROJECT_ROOT, "main.py"),
@@ -499,7 +499,8 @@ def main():
                         help=f"One of {PHASES}, or a comma-separated list (the cluster allows "
                              f"only two queued jobs per user, so phases can share a job).")
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--only", default=None, help="Restrict to one model short name.")
+    parser.add_argument("--only", default=None,
+                        help="Restrict to one model short name, or a comma-separated list.")
     parser.add_argument("--eval_batch_size", type=int, default=16)
     parser.add_argument("--test_overlap_policy", choices=["allow", "error", "drop"], default=None,
                         help="Required for training phases: what to do with Stage-2 training "

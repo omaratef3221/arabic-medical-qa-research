@@ -619,6 +619,11 @@ def r2_lora_config() -> dict:
     return cfg
 
 
+def only_matches(only: str | None, short: str) -> bool:
+    """--only filter: one model short name or a comma-separated list of them."""
+    return not only or short in {x.strip() for x in only.split(",")}
+
+
 def r2_smoke_models() -> list:
     """Smoke tests in their own phase: the four 7-9B models. The two large
     models are smoke-checked at the start of their own job (same download)."""
@@ -673,7 +678,7 @@ def r2_newmodels_matrix(only: str | None = None, include_full: bool = False) -> 
     groups = []
     for model in R2_SMALL_MODELS:
         short = short_name_for(model)
-        if only and only != short:
+        if not only_matches(only, short):
             continue
         specs = [
             R2RunSpec(run_name=f"{short}_s1-none_s2-none", model=model, stage2_method="none",
@@ -700,7 +705,7 @@ def r2_large_matrix(only: str | None = None) -> list:
     groups = []
     for model in R2_LARGE_MODELS:
         short = short_name_for(model)
-        if only and only != short:
+        if not only_matches(only, short):
             continue
         base = ["--max_memory_gib", "21", "--feasibility_first_n", "200",
                 "--feasibility_max_hours", "3"]
