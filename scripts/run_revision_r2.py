@@ -187,8 +187,85 @@ def phase_preflight(args, results, failures):
           f"{sum(1 for r in runs.values() if common.R2_TAG in r['tags'])} tagged {common.R2_TAG} ---")
 
 
+PIPECHECK_PROJECT_SUFFIX = "-r2-pipecheck"
+
+
+def pipeline_check(args, results, failures):
+    """
+    End-to-end check of the new code path before any multi-hour run: a
+    3-minute LoRA training (64 samples, 1 epoch) + 50-question evaluation with
+    full W&B logging (config, cost, extended metrics, predictions artifact and
+    table). Logged to a SEPARATE W&B project so the paper's project stays clean.
+    """
+    model = common.ALLAM
+    short = short_name_for(model)
+    project = common.WANDB_PROJECT + PIPECHECK_PROJECT_SUFFIX
+    run_name = f"pipecheck_{short}_{os.environ.get('SLURM_JOB_ID', 'local')}"
+    out_dir = os.path.join(r2_scratch(), "outputs", run_name)
+    pred_dir = os.path.join(r2_scratch(), "predictions")
+    cmd = [sys.executable, os.path.join(PROJECT_ROOT, "main.py"),
+           "--model", model, "--stage1_method", "none", "--stage2_method", "lora",
+           "--output_dir", out_dir, "--predictions_dir", pred_dir,
+           "--run_name", run_name, "--wandb_project", project, "--wandb_tags", "r2-pipecheck",
+           "--do_train", "--do_eval", "--max_train_samples", "64", "--max_eval_samples", "50",
+           "--stage2_epochs", "1", "--test_overlap_policy", "allow",
+           "--lora_r", "64", "--lora_alpha", "128", "--lora_dropout", "0.0",
+           "--learning_rate", "0.0002", "--eval_batch_size", str(args.eval_batch_size),
+           "--no_hub_upload", "--no_checkpoints", "--log_predictions_artifact"]
+    print(f"PIPELINE CHECK (W&B project {project}): {run_name}\n    {' '.join(cmd[1:])}")
+    results.append("LAUNCH")
+    if args.dry_run:
+        return True
+    stage_model(model, False)
+    try:
+        rc = subprocess.run(cmd, cwd=PROJECT_ROOT).returncode
+    finally:
+        shutil.rmtree(out_dir, ignore_errors=True)
+        for ext_ in (".parquet", ".csv"):
+            p = os.path.join(pred_dir, run_name + ext_)
+            if os.path.isfile(p):
+                os.remove(p)
+    if rc != 0:
+        print(f"PIPELINE CHECK FAILED: exit {rc}")
+        failures.append("pipeline_check")
+        return False
+    import wandb
+    api = wandb.Api(timeout=60)
+    runs = [r for r in api.runs(f"{common.WANDB_ENTITY}/{project}",
+                                filters={"display_name": run_name})]
+    if not runs:
+        print("PIPELINE CHECK FAILED: run not found in W&B")
+        failures.append("pipeline_check")
+        return False
+    run = api.run(f"{common.WANDB_ENTITY}/{project}/{runs[0].id}")
+    summ, cfg = run.summary, run.config
+    need_summary = ["eval/accuracy", "eval/macro_f1", "eval/acc_ci_lo", "eval/f1_ci_hi", "eval/ece",
+                    "eval/brier", "eval/nll", "eval/tie_rate", "eval/pred_share_A",
+                    "cost/wall_time_s", "cost/gpu_hours", "cost/train_peak_mem_gib_total",
+                    "cost/eval_peak_mem_gib_total", "cost/trainable_params",
+                    "predictions_artifact", "r2/complete"]
+    need_config = ["train_precision", "inference_precision", "quantization", "effective_lora_r",
+                   "effective_per_device_train_batch_size", "effective_gradient_accumulation_steps",
+                   "effective_seed", "pkg_transformers", "env_name", "test_overlap_train_rows"]
+    missing = [k for k in need_summary if summ.get(k) is None] + \
+              [k for k in need_config if cfg.get(k) is None]
+    arts = [a.name for a in run.logged_artifacts() if a.type == "predictions"]
+    print(f"PIPELINE CHECK: state={run.state} acc(50)={summ.get('eval/accuracy')} "
+          f"ece={summ.get('eval/ece')} gpu_hours={summ.get('cost/gpu_hours')} "
+          f"lora_r={cfg.get('effective_lora_r')} artifacts={arts} url={run.url}")
+    if run.state != "finished" or missing or not arts:
+        print(f"PIPELINE CHECK FAILED: missing in W&B: {missing}; artifacts: {arts}")
+        failures.append("pipeline_check")
+        return False
+    print("PIPELINE CHECK OK: training, evaluation and every W&B field verified.")
+    return True
+
+
 def phase_smoke(args, results, failures):
     print(f"\n{'#' * 70}\n# Phase: smoke (50 questions, --no_wandb, four 7-9B models)\n{'#' * 70}")
+    if not args.only and not pipeline_check(args, results, failures):
+        print("Stopping the smoke phase: the pipeline check failed.")
+        return
     for model in common.r2_smoke_models():
         short = short_name_for(model)
         if args.only and args.only != short:
