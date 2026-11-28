@@ -176,9 +176,12 @@ def parse_args():
         help="Per-GPU max_memory cap in GiB (GPU-only map: no CPU/disk offload).")
     parser.add_argument("--gpu0_max_memory_gib", type=float, default=None,
         help="Lower cap for GPU 0 only (headroom for embeddings + their gradient).")
-    parser.add_argument("--device_map", default="auto", choices=["auto", "sequential"],
-        help="'sequential' fills the GPUs in order up to exactly the max_memory "
-             "caps; 'auto' re-balances evenly and ignores a looser cap.")
+    parser.add_argument("--device_map", default="auto",
+        choices=["auto", "sequential", "embeddings_first"],
+        help="'auto' re-balances the weights evenly and ignores a looser cap; "
+             "'sequential' fills the GPUs in order up to the max_memory caps; "
+             "'embeddings_first' is an explicit map: GPU 0 holds everything "
+             "except the decoder layers, which are split evenly over the other GPUs.")
     parser.add_argument("--test_overlap_policy", default="allow",
         choices=["allow", "error", "drop"],
         help="Stage-2 training rows that are also test questions: allow "

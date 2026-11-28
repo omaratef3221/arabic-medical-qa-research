@@ -640,14 +640,21 @@ def r2_silma_ladder() -> list:
     rung 2 = batch 2 x accum 8, rung 3 = batch 1 x accum 16 with GPU 0 capped
     at 10 GiB. That cap did nothing: accelerate re-balanced the weights to the
     same placement as rungs 1-2 (4.29 GiB on GPU 0 = embeddings + 7 layers).
-    GPU 0 holds the 256k-token embedding matrix (1.71 GiB), its gradient, its
-    optimizer state and the vocabulary-sized temporaries, so it needs real
-    headroom. The rungs below repeat rung 3 with a cap that is enforced
-    (device_map=sequential): GPU 0 keeps ONLY the embeddings, the 42 decoder
-    layers go 14 / 14 / 14 on GPUs 1-3.
+    The device that holds the 256k-token embedding matrix (1.71 GiB, tied to
+    the LM head) also holds its gradient, its optimizer state and the
+    vocabulary-sized logits, so it needs real headroom.
+
+    A second attempt (job 15388) used device_map=sequential with caps of
+    2.0 / 5.4 / 5.4 / 5.4 GiB. accelerate did not place it as intended: GPU 0
+    stayed empty, the embeddings went to GPU 1 with 9 layers, and 5 layers
+    were offloaded to disk; it ran out of memory on GPU 1 at step 2.
+
+    The rungs below use an explicit map (device_map=embeddings_first): GPU 0
+    holds ONLY the embeddings, final norm and LM head; the 42 decoder layers
+    go 14 / 14 / 14 on GPUs 1-3 (14 layers peaked at 15.7 GiB in job 15388).
+    Training refuses to start if any weight is off the GPUs.
     """
-    headroom = ["--max_memory_gib", "5.4", "--gpu0_max_memory_gib", "2.0",
-                "--device_map", "sequential"]
+    headroom = ["--device_map", "embeddings_first"]
 
     def spec(bs, accum, label, eval_bs):
         return R2RunSpec(
@@ -655,9 +662,10 @@ def r2_silma_ladder() -> list:
             extra_args=["--per_device_train_batch_size", str(bs),
                         "--gradient_accumulation_steps", str(accum)] + headroom +
                        ["--run_note", f"silma-full {label}: batch {bs} x accum {accum}, GPU 0 holds "
-                                      f"only the embeddings (sequential max_memory 2.0/5.4/5.4/5.4 GiB)"],
+                                      f"only embeddings + LM head, decoder layers 14/14/14 on "
+                                      f"GPUs 1-3 (explicit device map)"],
             eval_batch_size=eval_bs,
-            note=f"batch {bs} x accum {accum}, enforced max_memory map: GPU 0 = embeddings only")
+            note=f"batch {bs} x accum {accum}, explicit device map: GPU 0 = embeddings + LM head only")
     return [
         ("rung3a", spec(4, 4, "rung3a", 16)),
         ("rung3b", spec(2, 8, "rung3b", 4)),

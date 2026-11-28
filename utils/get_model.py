@@ -58,7 +58,10 @@ def _nf4_config() -> BitsAndBytesConfig:
 #   device_map   - "auto" (default: accelerate re-balances the weights evenly
 #                  over the GPUs, which silently overrides a looser max_memory
 #                  cap) or "sequential" (fill the GPUs in order up to exactly
-#                  the max_memory caps - the only way to really keep GPU 0 light)
+#                  the max_memory caps) or "embeddings_first" (an explicit map:
+#                  GPU 0 holds everything except the decoder layers, which are
+#                  split evenly over the other GPUs; see
+#                  embeddings_first_device_map)
 LOAD_OPTIONS: dict = {"max_memory": None, "load_in_8bit": False, "device_map": "auto"}
 
 
@@ -102,6 +105,70 @@ def mark_model_parallel(model) -> bool:
     return False
 
 
+def embeddings_first_device_map(model_name: str, n_gpus: int | None = None,
+                                trust_remote_code: bool = False) -> dict:
+    """
+    Explicit device map for full fine-tuning of a model with a very large
+    vocabulary (SILMA: 256k tokens, embedding matrix tied to the LM head).
+
+    GPU 0 holds every module that is not a decoder layer (embeddings, final
+    norm, LM head) and therefore also the embedding gradient, its optimizer
+    state and the vocabulary-sized logits. The decoder layers are split evenly
+    over the remaining GPUs.
+
+    accelerate's "auto" and "sequential" strategies cannot express this: "auto"
+    re-balances the weights evenly, and "sequential" with a small cap on GPU 0
+    left GPU 0 empty and offloaded five layers to disk (job 15388).
+    """
+    import math
+    from accelerate import init_empty_weights
+    from transformers import AutoConfig
+
+    n_gpus = torch.cuda.device_count() if n_gpus is None else n_gpus
+    if n_gpus < 2:
+        raise RuntimeError("device_map=embeddings_first needs at least two GPUs.")
+    config = AutoConfig.from_pretrained(model_name, trust_remote_code=trust_remote_code)
+    with init_empty_weights():
+        skeleton = AutoModelForCausalLM.from_config(config, trust_remote_code=trust_remote_code)
+    stacks = [(name, mod) for name, mod in skeleton.named_modules()
+              if isinstance(mod, torch.nn.ModuleList) and len(mod) > 0]
+    if not stacks:
+        raise RuntimeError(f"No decoder layer stack found in {model_name}.")
+    stack_name, stack = max(stacks, key=lambda item: len(item[1]))
+    per_gpu = math.ceil(len(stack) / (n_gpus - 1))
+    device_map = {f"{stack_name}.{i}": 1 + i // per_gpu for i in range(len(stack))}
+
+    def assign_rest(prefix, module):
+        for name, child in module.named_children():
+            full = f"{prefix}.{name}" if prefix else name
+            if full == stack_name:
+                continue
+            if stack_name.startswith(full + "."):
+                assign_rest(full, child)      # container of the layer stack
+            else:
+                device_map[full] = 0
+
+    assign_rest("", skeleton)
+    counts = {g: sum(1 for k, v in device_map.items()
+                     if v == g and k.startswith(stack_name + "."))
+              for g in range(n_gpus)}
+    print(f"device_map=embeddings_first: {len(stack)} layers of '{stack_name}' -> "
+          f"{counts}; on GPU 0: {sorted(k for k, v in device_map.items() if v == 0)}")
+    return device_map
+
+
+def assert_on_gpus(placement: dict):
+    """Training must never run with weights offloaded to CPU or disk
+    (`meta` = accelerate's placeholder for disk-offloaded weights)."""
+    devices = [d for d in placement if d != "embeddings_on"]
+    bad = [d for d in devices if d == "meta" or (d == "cpu" and any(
+        x.startswith("cuda") for x in devices))]
+    if bad:
+        raise RuntimeError(
+            f"Some weights are not on a GPU ({ {d: placement[d] for d in bad} }). "
+            f"Offload to CPU/disk is not allowed; change the device map.")
+
+
 def build_max_memory(per_gpu_gib: float | None, gpu0_gib: float | None = None) -> dict | None:
     """GPU-only max_memory map; `gpu0_gib` leaves extra headroom on GPU 0."""
     if per_gpu_gib is None and gpu0_gib is None:
@@ -143,7 +210,11 @@ def _from_pretrained_kwargs(model_name: str, load_in_4bit: bool) -> dict:
         kwargs["quantization_config"] = BitsAndBytesConfig(load_in_8bit=True)
     else:
         kwargs[dtype_kwarg()] = torch.bfloat16
-    if LOAD_OPTIONS["max_memory"]:
+    if LOAD_OPTIONS["device_map"] == "embeddings_first":
+        # explicit module -> GPU map; max_memory does not apply to it
+        kwargs["device_map"] = embeddings_first_device_map(
+            model_name, trust_remote_code=spec.trust_remote_code)
+    elif LOAD_OPTIONS["max_memory"]:
         kwargs["max_memory"] = LOAD_OPTIONS["max_memory"]
     return kwargs
 

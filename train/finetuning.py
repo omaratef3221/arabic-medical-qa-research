@@ -33,6 +33,7 @@ from utils.get_model import (
     _build_lora_config,
     placement_report,
     mark_model_parallel,
+    assert_on_gpus,
 )
 from utils.prompt_template import format_medarabench_sample
 from utils import wandb_logger
@@ -256,6 +257,7 @@ def run_task_finetuning(
     sharded = mark_model_parallel(model)
     print(f"  Weight placement: {placement} | sharded over GPUs: {sharded}")
     wandb_logger.update_config({"weight_placement": str(placement)})
+    assert_on_gpus(placement)
 
     # The LoRA hyperparameters actually applied (after CLI overrides and any
     # per-architecture target-module mapping) - logged to W&B after training.
