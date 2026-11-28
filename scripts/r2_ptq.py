@@ -209,6 +209,14 @@ def restore_base_config(model: str, target: str):
               f"{ {k: (staged.get(k), base.get(k)) for k in one_sided} }")
     differing = sorted(k for k in set(base) & set(staged)
                        if base[k] != staged[k] and k not in CONFIG_KEYS_REWRITTEN_BY_5X)
+    # Qwen2: 5.x stores sliding_window=None when use_sliding_window is false
+    # (the original config keeps the unused 131072). Not an architecture change.
+    if ("sliding_window" in differing and staged["sliding_window"] is None
+            and not base.get("use_sliding_window", False)
+            and not staged.get("use_sliding_window", False)):
+        differing.remove("sliding_window")
+        print(f"[stage] sliding_window: 5.x saved None for the unused value "
+              f"{base['sliding_window']} (use_sliding_window is false)")
     if differing:
         raise RuntimeError(
             f"STOP: the staged checkpoint's config differs from {model} in {differing}: "
