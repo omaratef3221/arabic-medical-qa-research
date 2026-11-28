@@ -74,7 +74,8 @@ export R2_ENV_NAME=medical_llm
 # ALLaM-7B ships a SentencePiece-only tokenizer. `sentencepiece` is therefore
 # installed into a throw-away directory on scratch and put on PYTHONPATH.
 mkdir -p "$R2_SCRATCH/pylibs"
-pip install --quiet --no-deps --no-cache-dir --target "$R2_SCRATCH/pylibs" sentencepiece \
+pip install --quiet --no-deps --no-cache-dir --only-binary=:all: \
+    --target "$R2_SCRATCH/pylibs" "sentencepiece==0.2.0" \
     || { echo "FATAL: could not install sentencepiece to scratch"; exit 1; }
 export PYTHONPATH="$R2_SCRATCH/pylibs${PYTHONPATH:+:$PYTHONPATH}"
 python -c "import sentencepiece, google.protobuf; print('sentencepiece', sentencepiece.__version__, '| protobuf', google.protobuf.__version__)"
