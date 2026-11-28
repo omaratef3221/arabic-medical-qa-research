@@ -32,6 +32,14 @@ def _configure_tokenizer(tokenizer, model_name: str | None = None):
     return _registry_configure_tokenizer(tokenizer, spec)
 
 
+def dtype_kwarg() -> str:
+    """from_pretrained takes `dtype` from transformers 4.56 on; the older
+    release in the quantization env (4.51.3) only knows `torch_dtype`."""
+    import transformers
+    major, minor = (int(x) for x in transformers.__version__.split(".")[:2])
+    return "dtype" if (major, minor) >= (4, 56) else "torch_dtype"
+
+
 def _nf4_config() -> BitsAndBytesConfig:
     """QLoRA quantization: NF4 4-bit with double quantization (Dettmers 2023)."""
     return BitsAndBytesConfig(
@@ -134,7 +142,7 @@ def _from_pretrained_kwargs(model_name: str, load_in_4bit: bool) -> dict:
     elif LOAD_OPTIONS["load_in_8bit"]:
         kwargs["quantization_config"] = BitsAndBytesConfig(load_in_8bit=True)
     else:
-        kwargs["dtype"] = torch.bfloat16
+        kwargs[dtype_kwarg()] = torch.bfloat16
     if LOAD_OPTIONS["max_memory"]:
         kwargs["max_memory"] = LOAD_OPTIONS["max_memory"]
     return kwargs

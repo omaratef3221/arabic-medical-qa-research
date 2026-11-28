@@ -15,6 +15,15 @@ Per source checkpoint (see common.R2_PTQ_SOURCES):
 Every variant runs in its own worker process on a single GPU with the same
 evaluation batch size, so peak memory and questions/second are comparable.
 
+Tools. The compute nodes run Amazon Linux 2 (glibc 2.26), for which PyTorch
+2.6.0 is the newest release with wheels. Current GPT-QModel (>= 4.0, torch >=
+2.7/2.8) and llm-compressor (torch >= 2.9) therefore cannot be installed. The
+newest tool versions that run on torch 2.6.0 are used instead, in a throw-away
+venv on scratch (see slurm/revision_r2.sh):
+  GPTQ  gptqmodel 2.2.0, pure-PyTorch kernel (TorchQuantLinear, packed weights)
+  AWQ   autoawq 0.2.9 (GEMM format, packed weights, Triton dequantisation)
+All four variants of a model are evaluated in that same venv.
+
 Calibration data: 256 samples, fixed seed, from the Stage-2 TRAINING split
 only, after removing every row whose question also appears in the test set;
 zero overlap with test and validation is asserted and the ids are logged.
@@ -74,7 +83,13 @@ def du_gb(path: str) -> float:
     return int(out.stdout.split()[0]) / 1e9
 
 
+SELFTEST_SOURCE = {"model": "Qwen/Qwen2.5-0.5B-Instruct", "source_run": "selftest_qwen2.5-0.5b",
+                   "kind": "tiny public model, toolchain self-test only", "role": "self-test"}
+
+
 def resolve_source(key: str) -> dict:
+    if key == "selftest":
+        return SELFTEST_SOURCE
     if key == "fanar":
         return dict(common.R2_PTQ_SOURCES[1]["fallback"], role="Arabic-centric (fallback for Jais-2)")
     return common.R2_PTQ_SOURCES[SOURCE_KEYS[key]]
@@ -140,6 +155,13 @@ def stage_source(src: dict):
     if os.path.isfile(os.path.join(target, "config.json")):
         print(f"[stage] {target} already present")
         return target
+    if src is SELFTEST_SOURCE or src.get("role") == "self-test":
+        os.makedirs(target, exist_ok=True)
+        from utils.get_model import dtype_kwarg
+        model = AutoModelForCausalLM.from_pretrained(src["model"], **{dtype_kwarg(): torch.bfloat16})
+        model.save_pretrained(target)
+        AutoTokenizer.from_pretrained(src["model"]).save_pretrained(target)
+        return target
     ckpt = common.resolve_checkpoint_dir(src["source_run"], "stage2")
     if ckpt is None:
         raise RuntimeError(f"STOP: no Stage-2 checkpoint for {src['source_run']} under {OUTPUTS_DIR}")
@@ -201,73 +223,59 @@ def _calibration_texts(src: dict) -> list:
     return out
 
 
-def _gptqmodel_backend(kind: str):
-    """Pure-PyTorch packed kernels of GPT-QModel (no compiled kernel needed)."""
-    from gptqmodel import BACKEND
-    names = {"gptq": ["GPTQ_TORCH", "TORCH"], "awq": ["AWQ_TORCH", "TORCH_AWQ"]}[kind]
-    for name in names:
-        if hasattr(BACKEND, name):
-            return getattr(BACKEND, name)
-    return BACKEND.AUTO
-
-
-def _quantize_with_gptqmodel(src: dict, out_dir: str, kind: str) -> str:
-    """
-    GPTQ or AWQ, 4-bit, group size 128, through GPT-QModel (the library the
-    Transformers docs point to now that AutoGPTQ and AutoAWQ are retired).
-    GPTQ: symmetric (library default). AWQ: asymmetric (library example).
-    Models are loaded in fp16 for quantization, as the library recommends
-    (its AWQ kernels do not support bf16).
-    """
+def quantize_gptq(src: dict, out_dir: str) -> str:
+    """GPTQ, 4-bit, group size 128, library defaults otherwise (gptqmodel 2.2.0)."""
     import torch
     import gptqmodel
-    from gptqmodel import GPTQModel
+    from gptqmodel import BACKEND, GPTQModel, QuantizeConfig
+    from transformers import AutoTokenizer
     from utils import wandb_logger
-    from utils.model_registry import get_spec
 
-    if kind == "gptq":
-        try:
-            from gptqmodel.quantization import GPTQConfig as _Cfg
-        except ImportError:
-            from gptqmodel import QuantizeConfig as _Cfg
-        qcfg = _Cfg(bits=4, group_size=128)
-    else:
-        from gptqmodel.quantization import AWQConfig
-        qcfg = AWQConfig(bits=4, group_size=128, sym=False)
-    backend = _gptqmodel_backend(kind)
+    qcfg = QuantizeConfig(bits=4, group_size=128)
     texts = _calibration_texts(src)
     wandb_logger.update_config({
-        "ptq_tool": f"gptqmodel=={gptqmodel.__version__}", "ptq_method": kind, "ptq_bits": 4,
-        "ptq_group_size": 128, "ptq_sym": kind == "gptq", "ptq_backend": str(backend),
-        "ptq_load_dtype": "float16", "ptq_calibration_max_len": CALIBRATION_MAX_LEN,
-        "ptq_quantize_config": str(qcfg)[:1500],
-    })
-    spec = get_spec(src["model"])
-    load_kwargs = {"device": "cuda:0", "dtype": torch.float16}
-    if spec.attn_implementation:
-        load_kwargs["attn_implementation"] = spec.attn_implementation
-    try:
-        model = GPTQModel.load(bf16_dir(src["source_run"]), qcfg, **load_kwargs)
-    except TypeError:
-        load_kwargs.pop("attn_implementation", None)
-        model = GPTQModel.load(bf16_dir(src["source_run"]), qcfg, **load_kwargs)
-    try:
-        from gptqmodel import CalibrationConfig          # gptqmodel >= 7.11.2
-        model.quantize(CalibrationConfig(dataset=texts, batch_size=1), backend=backend)
-    except ImportError:
-        model.quantize(texts, batch_size=1)               # older releases
+        "ptq_tool": f"gptqmodel=={gptqmodel.__version__}", "ptq_method": "gptq", "ptq_bits": 4,
+        "ptq_group_size": 128, "ptq_kernel": "TORCH (TorchQuantLinear)",
+        "ptq_calibration_max_len": CALIBRATION_MAX_LEN,
+        "ptq_quantize_config": str(qcfg)[:1500]})
+    tok = AutoTokenizer.from_pretrained(bf16_dir(src["source_run"]), trust_remote_code=True)
+    model = GPTQModel.load(bf16_dir(src["source_run"]), qcfg)
+    model.quantize(texts, batch_size=1, tokenizer=tok, backend=BACKEND.TORCH)
     model.save(out_dir)
+    tok.save_pretrained(out_dir)
     del model
     torch.cuda.empty_cache()
     return out_dir
 
 
-def quantize_gptq(src: dict, out_dir: str) -> str:
-    return _quantize_with_gptqmodel(src, out_dir, "gptq")
-
-
 def quantize_awq(src: dict, out_dir: str) -> str:
-    return _quantize_with_gptqmodel(src, out_dir, "awq")
+    """AWQ, 4-bit, group size 128, zero point (asymmetric), GEMM format (autoawq 0.2.9)."""
+    import torch
+    import awq
+    from awq import AutoAWQForCausalLM
+    from transformers import AutoTokenizer
+    from utils import wandb_logger
+
+    quant_config = {"zero_point": True, "q_group_size": 128, "w_bit": 4, "version": "GEMM"}
+    texts = _calibration_texts(src)
+    wandb_logger.update_config({
+        "ptq_tool": f"autoawq=={awq.__version__}", "ptq_method": "awq", "ptq_bits": 4,
+        "ptq_group_size": 128, "ptq_kernel": "GEMM (WQLinear_GEMM, Triton dequantisation)",
+        "ptq_calibration_max_len": CALIBRATION_MAX_LEN,
+        "ptq_quantize_config": json.dumps(quant_config),
+        "ptq_calibration_note": "AutoAWQ concatenates the calibration prompts and cuts "
+                                "them into 512-token blocks"})
+    tok = AutoTokenizer.from_pretrained(bf16_dir(src["source_run"]), trust_remote_code=True)
+    model = AutoAWQForCausalLM.from_pretrained(
+        bf16_dir(src["source_run"]), torch_dtype=torch.float16, safetensors=True,
+        low_cpu_mem_usage=True, use_cache=False)
+    model.quantize(tok, quant_config=quant_config, calib_data=texts,
+                   max_calib_samples=len(texts), max_calib_seq_len=CALIBRATION_MAX_LEN)
+    model.save_quantized(out_dir)
+    tok.save_pretrained(out_dir)
+    del model
+    torch.cuda.empty_cache()
+    return out_dir
 
 
 QUANTIZERS = {"nf4": quantize_nf4, "gptq4": quantize_gptq, "awq4": quantize_awq}
@@ -288,18 +296,25 @@ def load_variant(src: dict, variant: str, model_dir: str):
     kwargs = {"device_map": {"": 0}, "trust_remote_code": spec.trust_remote_code}
     if spec.attn_implementation:
         kwargs["attn_implementation"] = spec.attn_implementation
+    from utils.get_model import dtype_kwarg
     if variant == "bf16":
-        kwargs["dtype"] = torch.bfloat16
+        kwargs[dtype_kwarg()] = torch.bfloat16
         model = AutoModelForCausalLM.from_pretrained(model_dir, **kwargs)
     elif variant == "nf4":
         model = AutoModelForCausalLM.from_pretrained(model_dir, **kwargs)
+    elif variant == "gptq4":
+        # pure-PyTorch kernel: qweight stays packed, dequantised per forward
+        from gptqmodel import BACKEND, GPTQModel
+        wrapper = GPTQModel.load(model_dir, device="cuda:0", backend=BACKEND.TORCH)
+        model = wrapper.model
     else:
-        # GPT-QModel keeps the weights packed between forwards and dequantizes
-        # per forward only; the wrapped HF model is what we evaluate.
-        from gptqmodel import GPTQModel
-        backend = _gptqmodel_backend("gptq" if variant == "gptq4" else "awq")
-        wrapper = GPTQModel.load(model_dir, device="cuda:0", backend=backend)
-        model = getattr(wrapper, "model", wrapper)
+        # GEMM modules keep qweight/qzeros/scales packed; fuse_layers=False
+        # keeps the plain HF module structure so logits come out as usual
+        from awq import AutoAWQForCausalLM
+        wrapper = AutoAWQForCausalLM.from_quantized(model_dir, fuse_layers=False, safetensors=True)
+        model = wrapper.model
+    if getattr(model, "device", None) is None or str(model.device) == "cpu":
+        model = model.to("cuda:0")
     return model, tokenizer, packed_weight_report(model, variant)
 
 
@@ -328,6 +343,19 @@ def packed_weight_report(model, variant: str) -> dict:
 # Worker: one variant of one source, in its own process on one GPU
 # ---------------------------------------------------------------------------
 
+def bf16_reference_memory(source_run: str):
+    """Peak inference memory of the bf16 variant of the same model (W&B)."""
+    try:
+        import wandb
+        api = wandb.Api(timeout=60)
+        runs = [r for r in api.runs(f"{common.WANDB_ENTITY}/{common.WANDB_PROJECT}",
+                                    filters={"display_name": f"{source_run}_ptq-bf16"})
+                if r.state == "finished"]
+        return runs[0].summary.get("ptq/peak_inference_mem_gib") if runs else None
+    except Exception:
+        return None
+
+
 def worker(source_key: str, variant: str, attempt: int):
     import torch
     import pandas as pd
@@ -336,9 +364,10 @@ def worker(source_key: str, variant: str, attempt: int):
     from evaluation.evaluate import run_evaluation
 
     src = resolve_source(source_key)
+    selftest = source_key == "selftest"
     run_name = f"{src['source_run']}_ptq-{variant}"
     watch = run_cost.Stopwatch()
-    wandb_logger.init_run(
+    (wandb_logger.init_run if not selftest else (lambda **kw: None))(
         project=common.WANDB_PROJECT, run_name=run_name,
         config={"model": src["model"], "source_run": src["source_run"], "ptq_variant": variant,
                 "quantization": QUANT_LABEL[variant], "train_precision": "bf16",
@@ -385,10 +414,24 @@ def worker(source_key: str, variant: str, attempt: int):
         results = run_evaluation(
             model=model, tokenizer=tokenizer, output_dir=os.path.join(out_dir, "eval"),
             batch_size=EVAL_BATCH_SIZE, run_name=run_name, predictions_dir=pred_dir,
-            model_spec=get_spec(src["model"]), strict_test_set=True, log_predictions_to_wandb=True)
+            model_spec=get_spec(src["model"]), strict_test_set=not selftest,
+            max_samples=50 if selftest else None, log_predictions_to_wandb=not selftest,
+            log_to_wandb=not selftest)
         ext = results["extended"]
         summary["ptq/peak_inference_mem_gib"] = round(torch.cuda.max_memory_allocated(0) / 1024 ** 3, 3)
         summary["ptq/questions_per_second"] = round(ext["questions_per_second"], 3)
+
+        # Inference must run on the packed 4-bit weights: memory well below bf16
+        if variant != "bf16" and not selftest:
+            ref_mem = bf16_reference_memory(src["source_run"])
+            if ref_mem:
+                ratio = summary["ptq/peak_inference_mem_gib"] / ref_mem
+                summary["ptq/mem_ratio_vs_bf16"] = round(ratio, 3)
+                if ratio > 0.75:
+                    summary["ptq/packed_weights_verified"] = False
+                    raise RuntimeError(
+                        f"{variant}: peak inference memory is {ratio:.0%} of bf16 - the weights "
+                        f"do not stay packed during inference.")
 
         # Agreement with the July predictions of the bf16 source run
         ref_path = os.path.join(PREDICTIONS_DIR, f"{src['source_run']}.parquet")
@@ -414,14 +457,16 @@ def worker(source_key: str, variant: str, attempt: int):
                         "r2/complete": True})
         wandb_logger.update_summary(summary)
         print(f"PTQ RESULT {run_name}: acc={results['accuracy']:.4f} f1={results['macro_f1']:.4f} "
-              f"{json.dumps(summary)}")
-        wandb_logger.finish_run()
+              f"pred_dist={[round(ext[f'pred_share_{l}'], 2) for l in 'ABCDE']} {json.dumps(summary)}")
+        if not selftest:
+            wandb_logger.finish_run()
     except Exception as e:
         traceback.print_exc()
         wandb_logger.update_summary({**summary, "ptq/error": f"{type(e).__name__}: {str(e)[:500]}",
                                      "ptq/attempt": attempt, "r2/complete": False})
-        import wandb
-        wandb.finish(exit_code=1)
+        if not selftest:
+            import wandb
+            wandb.finish(exit_code=1)
         raise
     finally:
         shutil.rmtree(out_dir, ignore_errors=True)
@@ -571,6 +616,7 @@ def main():
     parser.add_argument("--worker", action="store_true")
     parser.add_argument("--stage-only", action="store_true")
     parser.add_argument("--equivalence", action="store_true")
+    parser.add_argument("--selftest", action="store_true")
     parser.add_argument("--source", default=None)
     parser.add_argument("--variant", default=None)
     parser.add_argument("--attempt", type=int, default=1)
@@ -585,6 +631,20 @@ def main():
     if args.equivalence:
         equivalence_check()
         return
+    if args.selftest:
+        # Toolchain check on a tiny public model: every variant end to end
+        # (quantize, save, reload, packed-weight report, 50 questions), no W&B.
+        src = SELFTEST_SOURCE
+        stage_source(src)
+        rcs = {}
+        for variant in [v for v in args.variants.split(",") if v]:
+            env = dict(os.environ)
+            rcs[variant] = subprocess.run(
+                [worker_python(), os.path.abspath(__file__), "--worker", "--source", "selftest",
+                 "--variant", variant], cwd=PROJECT_ROOT, env=env).returncode
+        shutil.rmtree(os.path.join(ptq_root(), src["source_run"]), ignore_errors=True)
+        print(f"SELFTEST exit codes: {rcs}")
+        sys.exit(0 if all(rc == 0 for rc in rcs.values()) else 1)
 
     variants = [v for v in args.variants.split(",") if v]
     sources = [s for s in args.sources.split(",") if s]

@@ -80,6 +80,33 @@ pip install --quiet --no-deps --no-cache-dir --only-binary=:all: \
 export PYTHONPATH="$R2_SCRATCH/pylibs${PYTHONPATH:+:$PYTHONPATH}"
 python -c "import sentencepiece, google.protobuf; print('sentencepiece', sentencepiece.__version__, '| protobuf', google.protobuf.__version__)"
 
+# ---- quantization env (phase ptq only): a venv on scratch -------------------
+# The nodes run Amazon Linux 2 (glibc 2.26): PyTorch 2.6.0 is the newest
+# release installable here, so current GPT-QModel / llm-compressor (torch >=
+# 2.8 / 2.9) cannot be used. The venv re-uses medical_llm's packages read-only
+# (same torch 2.6.0+cu124) and adds, on scratch only:
+#   transformers 4.51.3 (+ its tokenizers / huggingface_hub), autoawq 0.2.9,
+#   gptqmodel 2.2.0 installed WITHOUT its compiled kernels (they need GCC >= 9;
+#   the node has 7.3) - the pure-PyTorch kernel is used.
+# medical_llm itself is not modified. A leftover flash_attn build in
+# medical_llm cannot be loaded on this OS and is hidden from the venv.
+build_ptq_env() {
+    local V="$R2_SCRATCH/venv_r2"
+    python -m venv --system-site-packages "$V" || return 1
+    local SP; SP=$("$V/bin/python" -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")
+    echo "import sys; sys.modules['flash_attn'] = None" > "$SP/r2_block_flash_attn.pth"
+    "$V/bin/pip" install --quiet --prefer-binary "transformers==4.51.3" "autoawq==0.2.9" 2>&1 \
+        | grep -v -E "dependency resolver|trl 1.0.0 requires" ; [ "${PIPESTATUS[0]}" -eq 0 ] || return 1
+    CUDA_VISIBLE_DEVICES="" "$V/bin/pip" install --quiet --prefer-binary --no-build-isolation \
+        "gptqmodel==2.2.0" || return 1
+    "$V/bin/python" -c "import torch, transformers, gptqmodel, awq; print('quantization env: torch', torch.__version__, '| transformers', transformers.__version__, '| gptqmodel', gptqmodel.__version__, '| autoawq', awq.__version__)" 2>&1 | tail -1
+    export R2_PTQ_PYTHON="$V/bin/python"
+    du -sh "$V" | sed 's/^/quantization env size on scratch: /'
+}
+case ",$PHASE," in
+    *,ptq,*|*,all,*) build_ptq_env || { echo "FATAL: could not build the quantization env"; exit 1; } ;;
+esac
+
 echo "============================================"
 echo "Job ID      : $SLURM_JOB_ID"
 echo "Node        : $SLURMD_NODENAME"
