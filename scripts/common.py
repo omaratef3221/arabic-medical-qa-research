@@ -130,6 +130,8 @@ def fetch_wandb_runs(force: bool = False) -> dict:
                 "accuracy": run.summary.get("eval/accuracy"),
                 "macro_f1": run.summary.get("eval/macro_f1"),
                 "tags": list(run.tags or []),
+                "practical": run.summary.get("feasibility/practical"),
+                "id": run.id,
             }
             prev = runs_by_name.get(run.name)
             if prev is None or (info["state"] == "finished" and prev["state"] != "finished"):
@@ -484,3 +486,240 @@ def existing_conditions_matrix() -> list:
                 note="existing condition (inference-only re-eval)",
             ))
     return specs
+
+
+# ===========================================================================
+# Revision R2 (Cluster Computing major revision)
+#
+# Storage rule: W&B is the only system of record. Every R2 run writes its
+# heavy files to node-local scratch ($R2_SCRATCH, set by slurm/revision_r2.sh)
+# and the orchestrator deletes them as soon as the run has been logged.
+# ===========================================================================
+
+R2_TAG = "revision-r2"
+
+ALLAM = "humain-ai/ALLaM-7B-Instruct-preview"
+ACEGPT8 = "FreedomIntelligence/AceGPT-v2-8B-Chat"
+AYA = "CohereLabs/aya-expanse-8b"
+CMDR7B = "CohereLabs/c4ai-command-r7b-arabic-02-2025"
+R2_SMALL_MODELS = [ALLAM, ACEGPT8, AYA, CMDR7B]
+
+FANAR2 = "QCRI/Fanar-2-27B-Instruct"
+ACEGPT32 = "FreedomIntelligence/AceGPT-v2-32B-Chat"
+R2_LARGE_MODELS = [FANAR2, ACEGPT32]
+
+FANAR_LORA_REFERENCE_RUN = "fanar-1-9b-instruct_s1-none_s2-lora"
+SILMA_FULL_RUN = "silma-9b-instruct-v1.0_s1-none_s2-full"
+SILMA_QLORA_RUN = "silma-9b-instruct-v1.0_s1-none_s2-qlora"
+
+# Flags every R2 main.py call carries (storage rules + W&B-as-record).
+R2_COMMON_ARGS = ["--no_hub_upload", "--no_checkpoints",
+                  "--log_predictions_artifact", "--strict_test_set"]
+
+
+def r2_scratch() -> str:
+    """Node-local scratch root of the current job (placeholder in dry runs)."""
+    return os.environ.get("R2_SCRATCH") or "$R2_SCRATCH"
+
+
+def hf_cache_dirname(model: str) -> str:
+    return "models--" + model.replace("/", "--")
+
+
+@dataclass
+class R2RunSpec:
+    """One revision-R2 `python main.py ...` call. Everything lives on scratch."""
+    run_name: str
+    model: str
+    stage2_method: str            # "none" | "lora" | "full"
+    phase: str
+    train: bool = True
+    extra_args: list = field(default_factory=list)
+    eval_batch_size: int = 16
+    note: str = ""
+
+    @property
+    def output_dir(self) -> str:
+        return os.path.join(r2_scratch(), "outputs", self.run_name)
+
+    @property
+    def predictions_dir(self) -> str:
+        return os.path.join(r2_scratch(), "predictions")
+
+    def main_py_args(self, test_overlap_policy: str | None = None) -> list:
+        args = [
+            "--model", self.model,
+            "--stage1_method", "none",
+            "--stage2_method", self.stage2_method,
+            "--output_dir", self.output_dir,
+            "--predictions_dir", self.predictions_dir,
+            "--run_name", self.run_name,
+            "--wandb_tags", R2_TAG,
+            "--eval_batch_size", str(self.eval_batch_size),
+            "--do_eval",
+        ] + R2_COMMON_ARGS
+        if self.train:
+            args += ["--do_train", "--test_overlap_policy", test_overlap_policy or "<DECISION PENDING>"]
+        return args + list(self.extra_args)
+
+
+def r2_run_status(run_name: str) -> tuple[bool, str]:
+    """
+    R2 skip logic (W&B only - nothing is kept on disk): a configuration is
+    done when a finished W&B run of that name has eval/accuracy, or when a
+    finished feasibility run recorded that the full evaluation is impractical.
+    """
+    info = fetch_wandb_runs().get(run_name)
+    if not info or info["state"] != "finished":
+        return False, ""
+    if info["accuracy"] is not None:
+        return True, f"W&B finished run (acc={info['accuracy']:.4f})"
+    if info.get("practical") is False:
+        return True, "W&B finished feasibility run: impractical at this precision"
+    return False, ""
+
+
+def fanar_logged_lora_config() -> dict | None:
+    """LoRA hyperparameters W&B recorded for the July Fanar-1 LoRA run."""
+    try:
+        import wandb
+        api = wandb.Api(timeout=60)
+        runs = [r for r in api.runs(f"{WANDB_ENTITY}/{WANDB_PROJECT}",
+                                    filters={"display_name": FANAR_LORA_REFERENCE_RUN})
+                if r.state == "finished"]
+        if not runs:
+            return None
+        # Fetch the run by id: list queries may return a trimmed (lazy) config.
+        c = api.run(f"{WANDB_ENTITY}/{WANDB_PROJECT}/{runs[0].id}").config
+        return {"r": int(c["override_lora_r"]),
+                "alpha": int(c["override_lora_lora_alpha"]),
+                "lr": float(c["override_training_learning_rate"]),
+                "dropout": float(c["override_lora_lora_dropout"])}
+    except Exception as e:
+        print(f"[common] WARNING: could not read the Fanar LoRA config from W&B ({e})")
+        return None
+
+
+def r2_lora_config() -> dict:
+    """
+    The LoRA configuration for the new 7-9B models: the same one Fanar, Qwen
+    and SILMA received in July. Re-resolved from the sweep and asserted equal
+    to what W&B logged for the Fanar run; any difference is a hard stop.
+    """
+    cfg = best_sweep_config_for_new_models()
+    logged = fanar_logged_lora_config()
+    if logged is None:
+        raise RuntimeError("STOP: cannot read the LoRA config logged for "
+                           f"{FANAR_LORA_REFERENCE_RUN} from W&B.")
+    diff = {k: (cfg[k], logged[k]) for k in ("r", "alpha", "lr", "dropout")
+            if float(cfg[k]) != float(logged[k])}
+    if diff or cfg.get("target_modules"):
+        raise RuntimeError(f"STOP: resolved LoRA config differs from the one logged "
+                           f"for Fanar (resolved, logged): {diff}")
+    return cfg
+
+
+def r2_smoke_models() -> list:
+    """Smoke tests in their own phase: the four 7-9B models. The two large
+    models are smoke-checked at the start of their own job (same download)."""
+    return list(R2_SMALL_MODELS)
+
+
+def r2_silma_ladder() -> list:
+    """
+    Task 2: (rung label, spec). Effective batch 16, lr, epochs and seed are
+    identical on every rung; only the per-device batch / accumulation split,
+    the test-evaluation batch size and the GPU-0 memory cap change.
+    """
+    def spec(extra, note, eval_bs=16):
+        return R2RunSpec(run_name=SILMA_FULL_RUN, model=SILMA, stage2_method="full",
+                         phase="silma", extra_args=extra, eval_batch_size=eval_bs, note=note)
+    return [
+        ("rung1", spec(["--per_device_train_batch_size", "4", "--gradient_accumulation_steps", "4",
+                        "--run_note", "silma-full rung1: batch 4 x accum 4 (Fanar settings)"],
+                       "exactly Fanar's settings: bf16, 4 GPUs, batch 4 x accum 4, expandable_segments")),
+        ("rung2", spec(["--per_device_train_batch_size", "2", "--gradient_accumulation_steps", "8",
+                        "--run_note", "silma-full rung2: batch 2 x accum 8, eval batch 4"],
+                       "batch 2 x accum 8, evaluation batch size 4", eval_bs=4)),
+        ("rung3", spec(["--per_device_train_batch_size", "1", "--gradient_accumulation_steps", "16",
+                        "--max_memory_gib", "21", "--gpu0_max_memory_gib", "10",
+                        "--run_note", "silma-full rung3: batch 1 x accum 16, GPU0 capped at 10 GiB"],
+                       "batch 1 x accum 16, max_memory with headroom on GPU 0 (10 GiB)", eval_bs=4)),
+    ]
+
+
+def r2_silma_qlora_spec() -> R2RunSpec:
+    cfg = r2_lora_config()
+    return R2RunSpec(run_name=SILMA_QLORA_RUN, model=SILMA, stage2_method="lora",
+                     phase="silma", extra_args=["--qlora"] + lora_override_args(cfg),
+                     note="QLoRA fallback, only if all three full fine-tuning rungs fail")
+
+
+def r2_newmodels_matrix(only: str | None = None, include_full: bool = False) -> list:
+    """Task 3: per model -> [zero-shot, Stage-2 LoRA (July config)] (+ full if asked)."""
+    cfg = r2_lora_config()
+    groups = []
+    for model in R2_SMALL_MODELS:
+        short = short_name_for(model)
+        if only and only != short:
+            continue
+        specs = [
+            R2RunSpec(run_name=f"{short}_s1-none_s2-none", model=model, stage2_method="none",
+                      phase="newmodels", train=False, note="zero-shot"),
+            R2RunSpec(run_name=f"{short}_s1-none_s2-lora", model=model, stage2_method="lora",
+                      phase="newmodels", extra_args=lora_override_args(cfg) + ["--seed", "42"],
+                      note=f"Stage-2 LoRA, bf16, seed 42, r={cfg['r']} alpha={cfg['alpha']} "
+                           f"lr={cfg['lr']} dropout={cfg['dropout']} all-linear (= July Fanar config)"),
+        ]
+        if include_full:
+            specs.append(R2RunSpec(run_name=f"{short}_s1-none_s2-full", model=model,
+                                   stage2_method="full", phase="newmodels",
+                                   note="Stage-2 full fine-tuning (optional, off by default)"))
+        groups.append((model, specs))
+    return groups
+
+
+def r2_large_matrix(only: str | None = None) -> list:
+    """
+    Task 4: per large model, a precision ladder; stop at the first rung that
+    loads on the 4 GPUs without offload. Feasibility (first 200 questions) and
+    the full test set run in the same process, so the weights load once.
+    """
+    groups = []
+    for model in R2_LARGE_MODELS:
+        short = short_name_for(model)
+        if only and only != short:
+            continue
+        base = ["--max_memory_gib", "21", "--feasibility_first_n", "200",
+                "--feasibility_max_hours", "3"]
+        ladder = [
+            R2RunSpec(run_name=f"{short}_s1-none_s2-none", model=model, stage2_method="none",
+                      phase="large", train=False, extra_args=base + ["--inference_precision", "bf16"],
+                      note="zero-shot, bf16 across 4 GPUs (21 GiB each, no offload)"),
+            R2RunSpec(run_name=f"{short}_s1-none_s2-none_int8", model=model, stage2_method="none",
+                      phase="large", train=False, extra_args=base + ["--inference_precision", "int8"],
+                      note="fallback 1: bitsandbytes 8-bit (only if bf16 does not fit)"),
+            R2RunSpec(run_name=f"{short}_s1-none_s2-none_nf4", model=model, stage2_method="none",
+                      phase="large", train=False, extra_args=base + ["--inference_precision", "nf4"],
+                      note="fallback 2: bitsandbytes NF4 4-bit (only if 8-bit does not fit)"),
+        ]
+        groups.append((model, ladder))
+    return groups
+
+
+# Task 5: best Stage-2 fine-tuned checkpoint by Macro F1 (from the July
+# prediction files): Qwen2.5-7B -> LoRA r=64 (58.83), Jais-2-8B -> full FT
+# seed 2024 (52.41). Fallback for Jais-2 (custom code, gated): Fanar-1 LoRA.
+R2_PTQ_SOURCES = [
+    {"role": "general-purpose", "model": QWEN, "source_run": "qwen2.5-7b-instruct_s1-none_s2-lora",
+     "kind": "lora-adapter (merge into bf16 base, verify 59.90% before quantizing)"},
+    {"role": "Arabic-centric", "model": JAIS, "source_run": "jais-2-8b-chat_s1-none_s2-full_seed2024",
+     "kind": "full checkpoint",
+     "fallback": {"model": FANAR, "source_run": "fanar-1-9b-instruct_s1-none_s2-lora",
+                  "kind": "lora-adapter (merge, verify 57.32%)"}},
+]
+R2_PTQ_VARIANTS = ["nf4", "gptq4", "awq4"]
+
+
+def r2_ptq_run_names() -> list:
+    return [f"{src['source_run']}_ptq-{v}" for src in R2_PTQ_SOURCES for v in R2_PTQ_VARIANTS]

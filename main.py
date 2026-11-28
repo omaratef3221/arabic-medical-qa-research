@@ -66,6 +66,12 @@ def _build_overrides(args) -> dict | None:
         training["learning_rate"] = args.learning_rate
     if args.qlora:
         training["optimizer"] = "paged_adamw_8bit"
+    if args.per_device_train_batch_size is not None:
+        training["per_device_train_batch_size"] = args.per_device_train_batch_size
+    if args.gradient_accumulation_steps is not None:
+        training["gradient_accumulation_steps"] = args.gradient_accumulation_steps
+    if args.no_checkpoints:
+        training["save_strategy"] = "no"   # no intermediate checkpoints on disk
     if args.lora_r is not None:
         lora["r"] = args.lora_r
     if args.lora_alpha is not None:
@@ -150,6 +156,48 @@ def parse_args():
         help="Directory for per-sample prediction parquet files "
              "(default: <project>/predictions).")
 
+    # Revision R2: storage rules, memory ladder, precision, W&B-as-record
+    parser.add_argument("--no_hub_upload", action="store_true",
+        help="Never upload checkpoints to the Hugging Face Hub.")
+    parser.add_argument("--no_checkpoints", action="store_true",
+        help="save_strategy='no' during training and merge LoRA adapters in "
+             "memory for evaluation (nothing but the final Stage-2 weights "
+             "needed for evaluation is written to --output_dir).")
+    parser.add_argument("--per_device_train_batch_size", type=int, default=None,
+        help="Override the per-device train batch size from the YAML config.")
+    parser.add_argument("--gradient_accumulation_steps", type=int, default=None,
+        help="Override gradient accumulation steps (keep batch x accumulation "
+             "= 16 to match the published runs).")
+    parser.add_argument("--inference_precision", default="bf16",
+        choices=["bf16", "int8", "nf4"],
+        help="Precision of the model loaded for evaluation-only runs "
+             "(int8 / nf4 = bitsandbytes fallbacks for the large models).")
+    parser.add_argument("--max_memory_gib", type=float, default=None,
+        help="Per-GPU max_memory cap in GiB (GPU-only map: no CPU/disk offload).")
+    parser.add_argument("--gpu0_max_memory_gib", type=float, default=None,
+        help="Lower cap for GPU 0 only (headroom for embeddings + their gradient).")
+    parser.add_argument("--test_overlap_policy", default="allow",
+        choices=["allow", "error", "drop"],
+        help="Stage-2 training rows that are also test questions: allow "
+             "(protocol of the published runs), error, or drop.")
+    parser.add_argument("--log_predictions_artifact", action="store_true",
+        help="Store the per-question predictions in W&B as artifact "
+             "predictions-{run_name} and as a wandb.Table.")
+    parser.add_argument("--strict_test_set", action="store_true",
+        help="Assert the prediction table is exactly the 4,761 canonical test "
+             "questions in canonical order.")
+    parser.add_argument("--feasibility_first_n", type=int, default=None,
+        help="Large-model feasibility: time the first N test questions, log "
+             "load time / peak memory / seconds per question / projected time, "
+             "and only run the full test set if the projection is below "
+             "--feasibility_max_hours.")
+    parser.add_argument("--feasibility_max_hours", type=float, default=3.0)
+    parser.add_argument("--verify_lora_targets", action="store_true",
+        help="Smoke test: after loading the base model, check that the "
+             "all-linear LoRA target modules exist in this architecture.")
+    parser.add_argument("--run_note", default=None,
+        help="Free-text note stored in the W&B config (e.g. the memory-ladder rung).")
+
     # Dry-run / local testing
     parser.add_argument("--max_train_samples", type=int, default=None,
         help="Truncate training data to this many samples. "
@@ -176,12 +224,39 @@ def main():
         args.no_wandb = True
         print("Dry-run mode: max_train_samples=100, max_eval_samples=50, W&B disabled, bf16 disabled, 1 epoch")
 
-    load_in_4bit = (_is_70b(args.model) or args.qlora) and not args.dry_run
+    from utils import run_cost
+    total_watch = run_cost.Stopwatch()
+
+    load_in_4bit = (_is_70b(args.model) or args.qlora
+                    or args.inference_precision == "nf4") and not args.dry_run
+    load_in_8bit = args.inference_precision == "int8" and not args.dry_run
+    if args.do_train and args.inference_precision != "bf16":
+        raise SystemExit("--inference_precision int8/nf4 is for evaluation-only runs; "
+                         "use --qlora to train on a 4-bit base.")
     overrides = _build_overrides(args)
     run_name = args.run_name or _make_run_name(
         args.model, args.stage1_method, args.stage2_method
     )
     os.environ["WANDB_NAME"] = run_name
+
+    # Naming honesty: a training run on a 4-bit base is QLoRA and must say so.
+    if args.do_train and load_in_4bit and "_s2-lora" in run_name:
+        raise SystemExit(
+            f"Run {run_name!r} trains on a 4-bit quantized base: that is QLoRA and "
+            f"must be named '_s2-qlora', never '_s2-lora'."
+        )
+
+    quantization = "nf4-4bit" if load_in_4bit else ("int8" if load_in_8bit else "none")
+    train_precision = None
+    if args.do_train and args.stage2_method != "none":
+        train_precision = "nf4-4bit base + bf16 adapters" if load_in_4bit else "bf16"
+    inference_precision = {"nf4-4bit": "nf4-4bit", "int8": "int8"}.get(quantization, "bf16")
+
+    from utils.get_model import set_load_options, build_max_memory
+    max_memory = build_max_memory(args.max_memory_gib, args.gpu0_max_memory_gib)
+    set_load_options(max_memory=max_memory, load_in_8bit=load_in_8bit)
+    if max_memory:
+        print(f"max_memory (GPU only, no offload): {max_memory}")
 
     from utils.model_registry import get_spec
     model_spec = get_spec(args.model)
@@ -218,6 +293,21 @@ def main():
             run_config["stage1_epochs"] = args.stage1_epochs
         if args.stage2_epochs is not None:
             run_config["stage2_epochs"] = args.stage2_epochs
+        run_config.update({
+            "train_precision": train_precision,
+            "inference_precision": inference_precision,
+            "quantization": quantization,
+            "max_memory": str(max_memory) if max_memory else None,
+            "eval_batch_size": args.eval_batch_size,
+            "test_overlap_policy": args.test_overlap_policy,
+            "hub_upload": not args.no_hub_upload,
+            "no_checkpoints": args.no_checkpoints,
+            "run_note": args.run_note,
+            "env_name": run_cost.env_name(),
+            "n_gpus": run_cost.n_gpus(),
+            "slurm_job_id": os.environ.get("SLURM_JOB_ID"),
+            **{f"pkg_{k}": v for k, v in run_cost.package_versions().items()},
+        })
         # Merge hyperparameters from both configs
         for method in {args.stage1_method, args.stage2_method} - {"none"}:
             cfg_path = _config_path_for(method, script_dir)
@@ -306,6 +396,7 @@ def main():
             dry_run=args.dry_run,
             overrides=overrides,
             num_epochs_override=args.stage1_epochs,
+            upload_to_hub=not args.no_hub_upload,
         )
 
         gc.collect()
@@ -342,6 +433,8 @@ def main():
             max_eval_samples=args.max_eval_samples,
             dry_run=args.dry_run,
             overrides=s2_overrides or None,
+            upload_to_hub=not args.no_hub_upload,
+            test_overlap_policy=args.test_overlap_policy,
         )
 
         gc.collect()
@@ -358,9 +451,13 @@ def main():
     # ------------------------------------------------------------------
     if args.do_eval:
         from evaluation.evaluate import run_evaluation
-        from utils.get_model import load_model_and_tokenizer, load_from_checkpoint, merge_lora_and_save
+        from utils.get_model import (load_model_and_tokenizer, load_from_checkpoint,
+                                     merge_lora_and_save, assert_no_offload)
 
         os.makedirs(eval_dir, exist_ok=True)
+        run_cost.reset_gpu_peaks()
+        eval_watch = run_cost.Stopwatch()
+        save_merged = not args.no_checkpoints
 
         if args.stage2_method == "none" and args.stage1_method == "none":
             print("Zero-shot evaluation — loading base model...")
@@ -371,6 +468,16 @@ def main():
             )
             for p in model.parameters():
                 p.requires_grad = False
+            print(f"Model class: {model.__class__.__name__} | "
+                  f"chat template: {'yes' if getattr(tokenizer, 'chat_template', None) else 'NO'} | "
+                  f"pad token: {tokenizer.pad_token!r} (id {tokenizer.pad_token_id})")
+            if args.verify_lora_targets:
+                import yaml
+                from utils.get_model import resolve_lora_targets
+                with open(_config_path_for("lora", script_dir)) as f:
+                    lora_yaml = yaml.safe_load(f).get("lora", {})
+                resolved = resolve_lora_targets(model, lora_yaml, args.model)
+                print(f"LoRA target modules OK: {resolved['target_modules']}")
 
         elif args.stage2_method == "none" and args.stage1_method != "none":
             ckpt = stage1_checkpoint or stage1_dir
@@ -383,7 +490,7 @@ def main():
             )
             if args.stage1_method == "lora" and not args.qlora:
                 merged_dir = os.path.join(eval_dir, "_merged")
-                model = merge_lora_and_save(model, merged_dir, tokenizer)
+                model = merge_lora_and_save(model, merged_dir, tokenizer, save=save_merged)
 
         else:
             ckpt = stage2_checkpoint or stage2_dir
@@ -399,7 +506,49 @@ def main():
             # dequantization artefacts — evaluate with the adapter attached.
             if eval_method == "lora" and not args.qlora:
                 merged_dir = os.path.join(eval_dir, "_merged")
-                model = merge_lora_and_save(model, merged_dir, tokenizer)
+                model = merge_lora_and_save(model, merged_dir, tokenizer, save=save_merged)
+
+        assert_no_offload(model)
+        load_seconds = eval_watch.seconds()
+
+        run_full_eval = True
+        if args.feasibility_first_n:
+            n_feas = args.feasibility_first_n
+            feas = run_evaluation(
+                model=model, tokenizer=tokenizer,
+                output_dir=os.path.join(eval_dir, "feasibility"),
+                batch_size=args.eval_batch_size, data_dir=args.data_dir,
+                max_samples=n_feas, run_name=None, model_spec=model_spec,
+                log_to_wandb=False,
+            )["extended"]
+            sec_per_q = feas["inference_seconds"] / max(feas["n"], 1)
+            projected_h = sec_per_q * 4761 / 3600
+            practical = projected_h <= args.feasibility_max_hours
+            feas_summary = {
+                "feasibility/questions": feas["n"],
+                "feasibility/load_time_s": round(load_seconds, 1),
+                "feasibility/seconds_per_question": round(sec_per_q, 4),
+                "feasibility/projected_hours_full_test": round(projected_h, 3),
+                "feasibility/accuracy_first_n": feas["accuracy"],
+                "feasibility/practical": practical,
+                "feasibility/precision": inference_precision,
+            }
+            feas_summary.update({f"feasibility/{k}": v
+                                 for k, v in run_cost.gpu_peaks("eval").items()})
+            wandb_logger.update_summary(feas_summary)
+            print("Feasibility:", feas_summary)
+            if not practical:
+                print(f"Projected {projected_h:.2f} h for the full test set exceeds "
+                      f"{args.feasibility_max_hours} h - full evaluation NOT run.")
+                run_full_eval = False
+
+        if not run_full_eval:
+            if not args.no_wandb:
+                wandb_logger.update_summary({"r2/complete": False,
+                                             "cost/wall_time_s": round(total_watch.seconds(), 1)})
+                wandb_logger.finish_run()
+            print("\nAll done (feasibility only).")
+            return
 
         results = run_evaluation(
             model=model,
@@ -411,7 +560,16 @@ def main():
             run_name=run_name,
             predictions_dir=args.predictions_dir,
             model_spec=model_spec,
+            strict_test_set=args.strict_test_set,
+            log_predictions_to_wandb=args.log_predictions_artifact and not args.no_wandb,
         )
+
+        eval_cost = {"cost/eval_load_time_s": round(load_seconds, 1),
+                     "cost/eval_wall_time_s": round(eval_watch.seconds(), 1)}
+        eval_cost.update({f"cost/{k}": v for k, v in run_cost.gpu_peaks("eval").items()})
+        wandb_logger.update_summary(eval_cost)
+        print(f"  Eval peak GPU memory (total): {eval_cost.get('cost/eval_peak_mem_gib_total')} GiB "
+              f"| model load {load_seconds:.0f}s")
 
         print(f"\nExperiment complete.")
         print(f"  Accuracy : {results['accuracy']:.4f}")
@@ -424,10 +582,42 @@ def main():
     # Finish W&B run
     # ------------------------------------------------------------------
     if not args.no_wandb:
+        wall = total_watch.seconds()
+        n_gpus = run_cost.n_gpus()
+        import wandb
+        summ = wandb.run.summary if wandb.run is not None else {}
+        peaks = [summ.get("cost/train_peak_mem_gib_total"), summ.get("cost/eval_peak_mem_gib_total")]
+        peaks = [p for p in peaks if p is not None]
+        wandb_logger.update_summary({
+            "cost/wall_time_s": round(wall, 1),
+            "cost/n_gpus": n_gpus,
+            "cost/gpu_hours": round(wall / 3600 * n_gpus, 4),
+            "cost/node_hours": round(wall / 3600, 4),
+            "cost/peak_mem_gib_total": max(peaks) if peaks else None,
+            "r2/complete": bool(args.do_eval),
+        })
         wandb_logger.finish_run()
 
     print("\nAll done.")
 
 
+EXIT_OOM = 42            # CUDA out of memory
+EXIT_DOES_NOT_FIT = 43   # model cannot be placed on the GPUs without offload
+
 if __name__ == "__main__":
-    main()
+    import traceback
+    try:
+        main()
+    except torch.OutOfMemoryError:
+        traceback.print_exc()
+        print("EXIT: CUDA out of memory", file=sys.stderr)
+        sys.exit(EXIT_OOM)
+    except (RuntimeError, ValueError) as e:
+        traceback.print_exc()
+        msg = str(e).lower()
+        if "out of memory" in msg:
+            sys.exit(EXIT_OOM)
+        if "offload" in msg or "does not fit on the gpus" in msg:
+            print("EXIT: model does not fit on the GPUs without offload", file=sys.stderr)
+            sys.exit(EXIT_DOES_NOT_FIT)
+        sys.exit(1)

@@ -23,6 +23,9 @@ class ModelSpec:
     # Letter variants to try, in order, when resolving answer-token IDs.
     # Each must encode to exactly ONE token for the resolution to be accepted.
     answer_letter_variants: tuple = ("{letter}", " {letter}")
+    # Optional rename of the default all-linear LoRA targets for architectures
+    # that name their projections differently, e.g. {"q_proj": "query"}.
+    lora_target_map: dict | None = None
     notes: str = ""
 
 
@@ -91,6 +94,92 @@ _register(ModelSpec(
     is_chat=True,
     trust_remote_code=False,
     notes="General-purpose multilingual. eos=<|im_end|>; pad falls back to eos.",
+))
+
+
+# ---------------------------------------------------------------------------
+# Revision R2: additional base models
+# (facts read from each repo's config.json / tokenizer_config.json on
+#  2026-11-28; all six architectures load with transformers 5.5.1)
+# ---------------------------------------------------------------------------
+
+_register(ModelSpec(
+    hf_id="humain-ai/ALLaM-7B-Instruct-preview",
+    short_name="allam-7b-instruct-preview",
+    is_chat=True,
+    trust_remote_code=False,
+    notes=(
+        "LlamaForCausalLM (model_type=llama, 32 layers, hidden 4096, vocab "
+        "64000, bf16). Ships a chat template; no pad token -> pad=eos. "
+        "Standard q/k/v/o + gate/up/down projection names."
+    ),
+))
+
+_register(ModelSpec(
+    hf_id="FreedomIntelligence/AceGPT-v2-8B-Chat",
+    short_name="acegpt-v2-8b-chat",
+    is_chat=True,
+    trust_remote_code=False,
+    notes=(
+        "LlamaForCausalLM (Llama-3 8B base, vocab 128256, weights stored "
+        "fp16, loaded bf16 like every other model). tokenizer_config.json has "
+        "NO chat_template; the model card documents a plain-text "
+        "'<User>: ... <Assistant>: ' convention. Not used by our protocol "
+        "(raw '### Question' prompt for all models). No pad token -> pad=eos."
+    ),
+))
+
+_register(ModelSpec(
+    hf_id="CohereLabs/aya-expanse-8b",
+    short_name="aya-expanse-8b",
+    is_chat=True,
+    trust_remote_code=False,
+    pad_token_strategy="native",
+    notes=(
+        "Gated. Expected CohereForCausalLM (model_type=cohere) with a native "
+        "<PAD> token - TO BE CONFIRMED from config.json once gated access "
+        "works (401 on 2026-11-28). The smoke test prints the facts."
+    ),
+))
+
+_register(ModelSpec(
+    hf_id="CohereLabs/c4ai-command-r7b-arabic-02-2025",
+    short_name="command-r7b-arabic",
+    is_chat=True,
+    trust_remote_code=False,
+    pad_token_strategy="native",
+    notes=(
+        "Gated. Expected Cohere2ForCausalLM (model_type=cohere2, sliding-"
+        "window attention) with a native <PAD> token - TO BE CONFIRMED from "
+        "config.json once gated access works (401 on 2026-11-28)."
+    ),
+))
+
+_register(ModelSpec(
+    hf_id="QCRI/Fanar-2-27B-Instruct",
+    short_name="fanar-2-27b-instruct",
+    is_chat=True,
+    trust_remote_code=False,
+    attn_implementation="eager",
+    pad_token_strategy="native",
+    notes=(
+        "Gemma3ForCausalLM (model_type=gemma3_text, 62 layers, hidden 5376, "
+        "vocab 262208, 54 GB bf16). Gemma family -> eager attention, native "
+        "<pad>. Chat template ships as a separate file. Zero-shot only."
+    ),
+))
+
+_register(ModelSpec(
+    hf_id="FreedomIntelligence/AceGPT-v2-32B-Chat",
+    short_name="acegpt-v2-32b-chat",
+    is_chat=True,
+    trust_remote_code=False,
+    pad_token_strategy="native",
+    notes=(
+        "config.json declares LlamaForCausalLM (64 layers, hidden 5120, vocab "
+        "152064 - Qwen1.5-32B dimensions; 65 GB, weights stored fp16, loaded "
+        "bf16). Native pad token <|endoftext|>. Zero-shot only."
+    ),
 ))
 
 

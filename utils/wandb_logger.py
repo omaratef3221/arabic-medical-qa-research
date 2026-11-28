@@ -206,6 +206,69 @@ def log_eval_metrics(
 
 
 # ---------------------------------------------------------------------------
+# Revision R2: W&B is the system of record
+# ---------------------------------------------------------------------------
+
+def active() -> bool:
+    try:
+        import wandb
+        return wandb.run is not None
+    except ImportError:
+        return False
+
+
+def update_config(values: dict):
+    """Add/overwrite config entries on the active run (no-op without a run)."""
+    if not active():
+        return
+    wandb = _wandb()
+    wandb.config.update(values, allow_val_change=True)
+
+
+def update_summary(values: dict):
+    """Write scalar summary fields on the active run (no-op without a run)."""
+    if not active():
+        return
+    wandb = _wandb()
+    wandb.summary.update(values)
+
+
+def log_extended_eval(metrics: dict, stage: str = "eval"):
+    """
+    Log the extended per-run metrics (bootstrap CIs, ECE, Brier, NLL, tie
+    rate, predicted-label distribution, throughput) as summary fields under
+    the same `eval/` prefix as accuracy and Macro F1.
+    """
+    if not active():
+        return
+    skip = {"accuracy", "macro_f1"}  # already logged under the legacy keys
+    update_summary({f"{stage}/{k}": v for k, v in metrics.items() if k not in skip})
+
+
+def log_predictions(parquet_path: str, run_name: str, dataframe=None):
+    """
+    Store the per-question predictions in W&B: artifact
+    `predictions-{run_name}` (type `predictions`) plus a `predictions` table.
+    Blocks until the artifact is committed, so the local file can be deleted.
+    """
+    if not active():
+        return None
+    wandb = _wandb()
+    artifact = wandb.Artifact(f"predictions-{run_name}", type="predictions",
+                              metadata={"run_name": run_name,
+                                        "rows": None if dataframe is None else int(len(dataframe))})
+    artifact.add_file(parquet_path, name=f"{run_name}.parquet")
+    logged = wandb.log_artifact(artifact)
+    if dataframe is not None:
+        wandb.log({"predictions": wandb.Table(dataframe=dataframe)})
+    logged.wait()
+    update_summary({"predictions_artifact": f"predictions-{run_name}",
+                    "predictions_rows": None if dataframe is None else int(len(dataframe))})
+    print(f"W&B: predictions artifact committed: predictions-{run_name}")
+    return logged
+
+
+# ---------------------------------------------------------------------------
 # HF Hub link
 # ---------------------------------------------------------------------------
 

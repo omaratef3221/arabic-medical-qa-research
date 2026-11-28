@@ -15,6 +15,7 @@ Uploads the final checkpoint to HuggingFace Hub.
 
 import os
 import json
+import time
 import yaml
 import transformers
 from transformers import TrainerCallback
@@ -33,6 +34,8 @@ from utils.get_model import (
 )
 from utils.prompt_template import format_medarabench_sample
 from utils import wandb_logger
+from utils import run_cost
+from data.leakage import apply_overlap_policy
 
 
 def _load_config(config_path: str, overrides: dict | None = None) -> dict:
@@ -86,9 +89,16 @@ def run_task_finetuning(
     max_eval_samples: int | None = None,
     dry_run: bool = False,
     overrides: dict | None = None,
+    upload_to_hub: bool = True,
+    test_overlap_policy: str = "allow",
 ):
     """
     Run Stage 2 task-specific fine-tuning on MedAraBench.
+
+    upload_to_hub:       False -> never upload the checkpoint to the HF Hub
+    test_overlap_policy: what to do with training/validation questions that
+                         also appear in the test set: "allow" (protocol of the
+                         published runs), "error", or "drop" (see data/leakage.py)
 
     Args:
         model_name:        HuggingFace model identifier
@@ -240,6 +250,15 @@ def run_task_finetuning(
         )
     print(f"  Sanity check PASSED\n")
 
+    # The LoRA hyperparameters actually applied (after CLI overrides and any
+    # per-architecture target-module mapping) - logged to W&B after training.
+    peft_effective = None
+    if method == "lora" and hasattr(model, "peft_config"):
+        pc = model.peft_config.get("default")
+        if pc is not None:
+            peft_effective = {"r": pc.r, "alpha": pc.lora_alpha, "dropout": pc.lora_dropout,
+                              "target_modules": sorted(pc.target_modules), "bias": pc.bias}
+
     # ------------------------------------------------------------------ #
     # Load, clean, and split MedAraBench training data
     # ------------------------------------------------------------------ #
@@ -250,6 +269,20 @@ def run_task_finetuning(
     split = clean_dataset.train_test_split(test_size=val_split, seed=train_cfg.get("seed", 42))
     train_dataset = split["train"]
     eval_dataset = split["test"]
+
+    # Test-set overlap check (the split itself is unchanged: same seed, same
+    # 95/5 split as every published run; the policy decides what happens to
+    # rows that are also test questions).
+    test_clean = clean_medarabench(load_medarabench(split="test", data_dir=data_dir))
+    train_dataset, n_overlap_train = apply_overlap_policy(
+        train_dataset, test_clean, test_overlap_policy, "Stage-2 train split")
+    eval_dataset, n_overlap_val = apply_overlap_policy(
+        eval_dataset, test_clean, test_overlap_policy, "Stage-2 validation split")
+    wandb_logger.update_config({
+        "test_overlap_policy": test_overlap_policy,
+        "test_overlap_train_rows": n_overlap_train,
+        "test_overlap_val_rows": n_overlap_val,
+    })
 
     if max_train_samples is not None:
         train_dataset = train_dataset.select(range(min(max_train_samples, len(train_dataset))))
@@ -314,7 +347,35 @@ def run_task_finetuning(
     # Train
     # ------------------------------------------------------------------ #
     print("Starting Stage 2 training...")
+    run_cost.reset_gpu_peaks()
+    train_t0 = time.time()
     trainer.train()
+    train_seconds = time.time() - train_t0
+
+    # Cost of training -> W&B summary (wall time, peak memory per device,
+    # trainable parameter count, effective batch settings)
+    cost = {"cost/train_wall_time_s": round(train_seconds, 1),
+            "cost/trainable_params": int(trainable_params),
+            "cost/total_params": int(total_params),
+            "cost/trainable_pct": round(pct, 4)}
+    cost.update({f"cost/{k}": v for k, v in run_cost.gpu_peaks("train").items()})
+    wandb_logger.update_summary(cost)
+    wandb_logger.update_config({
+        "effective_per_device_train_batch_size": sft_config.per_device_train_batch_size,
+        "effective_gradient_accumulation_steps": sft_config.gradient_accumulation_steps,
+        "effective_batch_size": (sft_config.per_device_train_batch_size
+                                 * sft_config.gradient_accumulation_steps),
+        "effective_learning_rate": sft_config.learning_rate,
+        "effective_num_train_epochs": num_epochs,
+        "effective_save_strategy": str(sft_config.save_strategy),
+        "effective_seed": sft_config.seed,
+        "train_samples": len(train_dataset),
+        "val_samples": len(eval_dataset),
+        **({f"effective_lora_{k}": (list(v) if isinstance(v, (list, tuple, set)) else v)
+            for k, v in peft_effective.items()} if peft_effective else {}),
+    })
+    print(f"  Training wall time: {train_seconds/3600:.2f} h | "
+          f"peak GPU memory (total): {cost.get('cost/train_peak_mem_gib_total')} GiB")
 
     print(f"\nSaving Stage 2 checkpoint to: {output_dir}")
     trainer.save_model(output_dir)
@@ -342,7 +403,9 @@ def run_task_finetuning(
     # ------------------------------------------------------------------ #
     hf_repo_id = None
     resolved_token = hf_token or os.environ.get("HF_TOKEN")
-    if resolved_token and not dry_run:
+    if not upload_to_hub:
+        print("HF Hub upload disabled (--no_hub_upload).")
+    if upload_to_hub and resolved_token and not dry_run:
         try:
             from utils.hf_hub import upload_checkpoint_to_hub
             hf_repo_id = upload_checkpoint_to_hub(

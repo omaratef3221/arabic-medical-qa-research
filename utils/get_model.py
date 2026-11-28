@@ -42,6 +42,44 @@ def _nf4_config() -> BitsAndBytesConfig:
     )
 
 
+# Process-wide loading options set once by main.py (revision R2):
+#   max_memory   - {gpu_index: "21GiB", ...}; never contains "cpu"/"disk",
+#                  so nothing can be offloaded silently
+#   load_in_8bit - bitsandbytes int8 weights (inference-only fallback for the
+#                  large zero-shot models)
+LOAD_OPTIONS: dict = {"max_memory": None, "load_in_8bit": False}
+
+
+def set_load_options(max_memory: dict | None = None, load_in_8bit: bool = False):
+    LOAD_OPTIONS["max_memory"] = max_memory
+    LOAD_OPTIONS["load_in_8bit"] = load_in_8bit
+
+
+def build_max_memory(per_gpu_gib: float | None, gpu0_gib: float | None = None) -> dict | None:
+    """GPU-only max_memory map; `gpu0_gib` leaves extra headroom on GPU 0."""
+    if per_gpu_gib is None and gpu0_gib is None:
+        return None
+    n = torch.cuda.device_count()
+    if n == 0:
+        return None
+    default = per_gpu_gib if per_gpu_gib is not None else 21.0
+    mm = {i: f"{default:g}GiB" for i in range(n)}
+    if gpu0_gib is not None:
+        mm[0] = f"{gpu0_gib:g}GiB"
+    return mm
+
+
+def assert_no_offload(model):
+    """Fail if accelerate placed any module on CPU or disk."""
+    device_map = getattr(model, "hf_device_map", None) or {}
+    bad = {k: v for k, v in device_map.items() if str(v) in ("cpu", "disk")}
+    if bad:
+        raise RuntimeError(
+            f"Model does not fit on the GPUs: {len(bad)} module(s) were placed on "
+            f"CPU/disk (e.g. {list(bad.items())[:3]}). Offload is not allowed."
+        )
+
+
 def _from_pretrained_kwargs(model_name: str, load_in_4bit: bool) -> dict:
     """Assemble AutoModelForCausalLM.from_pretrained kwargs from the registry."""
     spec = get_spec(model_name)
@@ -54,9 +92,47 @@ def _from_pretrained_kwargs(model_name: str, load_in_4bit: bool) -> dict:
         kwargs["attn_implementation"] = spec.attn_implementation
     if load_in_4bit:
         kwargs["quantization_config"] = _nf4_config()
+    elif LOAD_OPTIONS["load_in_8bit"]:
+        kwargs["quantization_config"] = BitsAndBytesConfig(load_in_8bit=True)
     else:
         kwargs["dtype"] = torch.bfloat16
+    if LOAD_OPTIONS["max_memory"]:
+        kwargs["max_memory"] = LOAD_OPTIONS["max_memory"]
     return kwargs
+
+
+def resolve_lora_targets(model, lora_cfg: dict, model_name: str | None = None) -> dict:
+    """
+    Check that every LoRA target-module name matches at least one nn.Linear in
+    this architecture. Architectures that name their projections differently
+    declare a mapping in the registry (ModelSpec.lora_target_map); the mapping
+    is applied here and printed so it ends up in the job log.
+    """
+    cfg = dict(lora_cfg or {})
+    targets = list(cfg.get("target_modules") or
+                   ["q_proj", "k_proj", "v_proj", "o_proj",
+                    "gate_proj", "up_proj", "down_proj"])
+    spec = get_spec(model_name) if model_name else None
+    mapping = dict(getattr(spec, "lora_target_map", None) or {})
+    if mapping:
+        mapped = []
+        for t in targets:
+            new = mapping.get(t, t)
+            mapped.extend(new if isinstance(new, (list, tuple)) else [new])
+        print(f"LoRA target-module mapping for {model_name}: {targets} -> {mapped}")
+        targets = list(dict.fromkeys(mapped))
+    linear_suffixes = {name.split(".")[-1] for name, mod in model.named_modules()
+                       if isinstance(mod, torch.nn.Linear)
+                       or mod.__class__.__name__ in ("Linear4bit", "Linear8bitLt")}
+    missing = [t for t in targets if t not in linear_suffixes]
+    if missing:
+        raise ValueError(
+            f"LoRA target modules {missing} do not exist as linear layers in "
+            f"{model_name}. Linear layer names found: {sorted(linear_suffixes)}. "
+            f"Add a lora_target_map for this model in utils/model_registry.py."
+        )
+    cfg["target_modules"] = targets
+    return cfg
 
 
 def count_trainable_parameters(model) -> tuple[int, int, float]:
@@ -119,7 +195,7 @@ def load_model_and_tokenizer(
             )
         if hasattr(model, "enable_input_require_grads"):
             model.enable_input_require_grads()
-        cfg = lora_config or {}
+        cfg = resolve_lora_targets(model, lora_config or {}, model_name)
         peft_cfg = _build_lora_config(cfg)
         model = get_peft_model(model, peft_cfg)
         model.print_trainable_parameters()
@@ -177,7 +253,7 @@ def load_from_checkpoint(
     return model, tokenizer
 
 
-def merge_lora_and_save(model, save_path: str, tokenizer=None):
+def merge_lora_and_save(model, save_path: str, tokenizer=None, save: bool = True):
     """
     Merge a LoRA adapter into the base model weights and save to disk.
     Used for mixed-method experiments (LoRA Stage 1 → Full Stage 2).
@@ -186,8 +262,14 @@ def merge_lora_and_save(model, save_path: str, tokenizer=None):
         model:     PeftModel with LoRA adapter
         save_path: directory to save the merged model
         tokenizer: if provided, also save the tokenizer
+        save:      False -> merge in memory only (revision R2 evaluation: the
+                   returned in-memory model is what was always evaluated, so
+                   skipping the write changes nothing but disk usage)
     """
     merged = model.merge_and_unload()
+    if not save:
+        print("Merged LoRA adapter in memory (not written to disk).")
+        return merged
     merged.save_pretrained(save_path)
     if tokenizer is not None:
         tokenizer.save_pretrained(save_path)

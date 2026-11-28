@@ -76,6 +76,7 @@ def run_domain_adaptation(
     dry_run: bool = False,
     overrides: dict | None = None,
     num_epochs_override: int | None = None,
+    upload_to_hub: bool = True,
 ):
     """
     Run Stage 1 domain adaptation on AraMed.
@@ -212,7 +213,7 @@ def run_domain_adaptation(
     # ------------------------------------------------------------------ #
     hf_repo_id = None
     resolved_token = hf_token or os.environ.get("HF_TOKEN")
-    if resolved_token and not dry_run:
+    if upload_to_hub and resolved_token and not dry_run:
         try:
             from utils.hf_hub import upload_checkpoint_to_hub
             hf_repo_id = upload_checkpoint_to_hub(

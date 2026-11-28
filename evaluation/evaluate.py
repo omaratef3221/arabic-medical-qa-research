@@ -11,6 +11,8 @@ Final metrics are logged to W&B via wandb_logger.
 import os
 import json
 import csv
+import hashlib
+import time
 import torch
 import pandas as pd
 from datasets import Dataset
@@ -20,7 +22,31 @@ from data.clean_data import clean_medarabench
 from utils.prompt_template import format_medarabench_sample
 from utils.metrics import compute_all_metrics, compute_per_specialty_metrics
 from utils.model_registry import get_spec, resolve_answer_token_ids
+from utils.eval_metrics import extended_metrics
 from utils import wandb_logger
+
+# The cleaned MedAraBench test set every reported number is computed on:
+# 4,761 questions in the order of predictions/test_questions.csv. The hash is
+# sha256 of the comma-joined question_id sequence, so the check needs no file.
+TEST_SET_ROWS = 4761
+TEST_SET_QID_SHA256 = "95b1b74e403c942e6fb0d832de964e5547bc994b26cc37d7f13e4c52b5faca21"
+
+
+def question_id_fingerprint(question_ids) -> str:
+    return hashlib.sha256(",".join(str(int(q)) for q in question_ids).encode()).hexdigest()
+
+
+def assert_full_test_set(question_ids):
+    """Exactly the 4,761 test questions, in the canonical order."""
+    ids = list(question_ids)
+    if len(ids) != TEST_SET_ROWS:
+        raise AssertionError(f"Prediction table has {len(ids)} rows, expected {TEST_SET_ROWS}.")
+    fp = question_id_fingerprint(ids)
+    if fp != TEST_SET_QID_SHA256:
+        raise AssertionError(
+            "question_id sequence differs from predictions/test_questions.csv "
+            f"(fingerprint {fp[:16]}..., expected {TEST_SET_QID_SHA256[:16]}...)."
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -51,9 +77,17 @@ def evaluate_model(
     run_name: str | None = None,
     predictions_dir: str | None = None,
     model_spec=None,
+    strict_test_set: bool = False,
+    log_predictions_to_wandb: bool = False,
+    log_to_wandb: bool = True,
 ):
     """
     Evaluate a model on the MedAraBench test set using log-probability selection.
+
+    strict_test_set:          assert the prediction table is exactly the 4,761
+                              canonical test questions in canonical order
+    log_predictions_to_wandb: store the per-question predictions as a W&B
+                              artifact + table (revision R2: W&B is the record)
 
     Args:
         model:           loaded (and optionally merged) causal LM
@@ -92,6 +126,7 @@ def evaluate_model(
     per_sample_records: list[dict] = []
 
     samples = [test_dataset[i] for i in range(len(test_dataset))]
+    inference_t0 = time.time()
 
     for batch_start in range(0, len(samples), batch_size):
         batch = samples[batch_start : batch_start + batch_size]
@@ -144,6 +179,10 @@ def evaluate_model(
             print(f"  Evaluated {done}/{len(samples)} samples...")
 
     tokenizer.padding_side = original_padding_side
+    inference_seconds = time.time() - inference_t0
+
+    if strict_test_set:
+        assert_full_test_set([r["question_id"] for r in per_sample_records])
 
     # ------------------------------------------------------------------ #
     # Compute metrics
@@ -159,22 +198,46 @@ def evaluate_model(
         "answer_token_ids": {l: token_ids[l] for l in active_letters},
     }
 
+    # Extended metrics from the raw answer-letter logits: 95% bootstrap CIs
+    # (1,000 resamples, seed 0), ECE (15 bins), Brier, NLL, tie rate,
+    # predicted-label distribution, throughput.
+    ext_frame = pd.DataFrame({
+        "question_id": [r["question_id"] for r in per_sample_records],
+        "gold_label": references,
+        "pred_label": predictions,
+        **{f"logit_{l}": [r[f"logit_{l}"] for r in per_sample_records]
+           for l in active_letters},
+    })
+    extended = extended_metrics(ext_frame, n_boot=1000, seed=0)
+    extended["inference_seconds"] = inference_seconds
+    extended["questions_per_second"] = len(predictions) / max(inference_seconds, 1e-9)
+    extended["eval_batch_size"] = batch_size
+    results["extended"] = extended
+
     print(f"\n{'='*50}")
     print(f"Evaluation Results")
     print(f"  Accuracy : {results['accuracy']:.4f}")
     print(f"  Macro F1 : {results['macro_f1']:.4f}")
     print(f"  Samples  : {results['total_samples']}")
+    print(f"  Acc 95% CI : [{extended['acc_ci_lo']:.4f}, {extended['acc_ci_hi']:.4f}]")
+    print(f"  ECE / Brier / NLL : {extended['ece']:.4f} / {extended['brier']:.4f} / {extended['nll']:.4f}")
+    print(f"  Tie rate : {extended['tie_rate']:.4f}")
+    print("  Predicted-label distribution: "
+          + ", ".join(f"{l}={extended[f'pred_share_{l}']:.3f}" for l in active_letters))
+    print(f"  Throughput : {extended['questions_per_second']:.2f} questions/s")
     print(f"{'='*50}\n")
 
     # ------------------------------------------------------------------ #
     # Log to W&B
     # ------------------------------------------------------------------ #
-    wandb_logger.log_eval_metrics(
-        accuracy=overall["accuracy"],
-        macro_f1=overall["macro_f1"],
-        per_specialty=per_spec,
-        stage="eval",
-    )
+    if log_to_wandb:
+        wandb_logger.log_eval_metrics(
+            accuracy=overall["accuracy"],
+            macro_f1=overall["macro_f1"],
+            per_specialty=per_spec,
+            stage="eval",
+        )
+        wandb_logger.log_extended_eval(extended, stage="eval")
 
     # ------------------------------------------------------------------ #
     # Save to disk
@@ -203,6 +266,9 @@ def evaluate_model(
             per_sample_records, run_name, active_letters, predictions_dir
         )
         results["predictions_parquet"] = parquet_path
+        if log_predictions_to_wandb:
+            wandb_logger.log_predictions(
+                parquet_path, run_name, dataframe=pd.read_parquet(parquet_path))
 
     return results
 
@@ -246,6 +312,9 @@ def run_evaluation(
     run_name: str | None = None,
     predictions_dir: str | None = None,
     model_spec=None,
+    strict_test_set: bool = False,
+    log_predictions_to_wandb: bool = False,
+    log_to_wandb: bool = True,
 ):
     """
     Convenience wrapper: loads the MedAraBench test set and evaluates.
@@ -281,4 +350,7 @@ def run_evaluation(
         run_name=run_name,
         predictions_dir=predictions_dir,
         model_spec=model_spec,
+        strict_test_set=strict_test_set and max_samples is None,
+        log_predictions_to_wandb=log_predictions_to_wandb,
+        log_to_wandb=log_to_wandb,
     )
