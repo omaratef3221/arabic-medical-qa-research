@@ -2,6 +2,8 @@
 
 This document fully describes the datasets used and every preprocessing step applied to them. All numbers and code references have been validated against the live codebase and verified by executing the preprocessing pipeline on the actual data files.
 
+> **Note on train/test overlap.** Cleaning removes duplicates *within* each split only. Comparing the splits by content shows that 487 cleaned test questions have the same question text and options A–D as a cleaned training question (513 with the same option set in any order; 810 share the question text). See the README section "Test Questions That Also Occur in the Training Data" and `data/leakage.py`.
+
 ---
 
 ## Table of Contents

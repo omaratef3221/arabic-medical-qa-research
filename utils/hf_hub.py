@@ -115,7 +115,7 @@ def _write_model_card(
         "---",
         "language:",
         "- ar",
-        "license: llama3",
+        "license: other",   # the base model's own licence applies (see base_model)
         f"base_model: {model_name}",
         "tags:",
         "- arabic",
@@ -146,7 +146,7 @@ def _write_model_card(
         "",
         "## Evaluation",
         "",
-        "Evaluated on MedAraBench test set (4,959 MCQ samples) using log-probability selection.",
+        "Evaluated on the cleaned MedAraBench test set (4,761 MCQ samples) using log-probability selection.",
         "Metrics: **Accuracy** and **Macro F1** across answer classes A–E.",
         "",
     ]

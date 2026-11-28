@@ -2,6 +2,8 @@
 
 This document fully describes the model loading logic, fine-tuning strategies, and every hyperparameter used in the pipeline. **Every number, code path, and design decision has been validated against the live codebase.** File references include line numbers so you can verify against the source.
 
+> **Status.** This document was written for the original two-model pipeline; line numbers in code links have shifted since. Later additions, described in the README: a model registry with one `ModelSpec` per base model (`utils/model_registry.py`, eleven models), CLI overrides for seed, learning rate, LoRA hyperparameters, batch split and epochs, QLoRA (`--qlora`), GPU placement controls (`--max_memory_gib`, `--gpu0_max_memory_gib`, `--device_map sequential`), and the revision orchestrators under `scripts/`.
+
 ---
 
 ## Table of Contents
@@ -96,7 +98,7 @@ def _configure_tokenizer(tokenizer):
 Critical details:
 
 - **Pad token fallback:** Llama-3.1 has no pad token by default → reuse the EOS token. This is the standard practice in HuggingFace examples.
-- **Right padding for training:** required by causal LM loss computation (the right edge of the sequence is where loss is computed on the answer token).
+- **Right padding for training:** standard for causal LM training. Training uses TRL's `SFTTrainer` with a formatting function, so the loss is computed on **every** token of the formatted text (question, options and answer), not on the answer token only.
 - **For evaluation only:** `evaluation/evaluate.py:86-87` switches to **left padding** temporarily because batched generation/scoring needs the last real token (not pad) at a fixed position across the batch.
 
 ---

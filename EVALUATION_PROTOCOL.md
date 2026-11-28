@@ -1,6 +1,11 @@
 # Evaluation Protocol — Complete Reference
 
-This document fully describes how the pipeline evaluates fine-tuned models on the MedAraBench test set. **Every detail is validated against the live codebase** with line-numbered references. The protocol uses log-probability selection (no text generation) to eliminate decoding-strategy confounds.
+This document describes how the pipeline evaluates models on the MedAraBench test set. The protocol uses log-probability selection (no text generation) to eliminate decoding-strategy confounds.
+
+> **Status.** The scoring protocol described here is unchanged and is used by every run. The document was written for the original pipeline, so the line numbers in the code links have shifted. Three things were added later and are described in the README:
+> - answer-token resolution moved to `utils/model_registry.py` and now fails loudly instead of falling back (Section 4 below is updated);
+> - every run also computes bootstrap confidence intervals, ECE, Brier score, NLL and the tie rate (`utils/eval_metrics.py`);
+> - every run also writes a per-question parquet file with the five answer-letter logits, and revision-2 runs store it in W&B as artifact `predictions-{run_name}`.
 
 ---
 
@@ -155,45 +160,18 @@ A `PeftModel` keeps the base weights frozen and routes activations through the L
 
 This is the heart of the protocol. The model's vocabulary maps `"A"` to one specific token ID — but **which token ID depends on the tokenizer** and on whether `"A"` appears with or without a leading space.
 
-[evaluation/evaluate.py:28-54](evaluation/evaluate.py#L28-L54):
-
-```python
-def _get_answer_token_ids(tokenizer) -> dict[str, int]:
-    """
-    Return the first token ID for each answer letter.
-
-    Tries both plain ("A") and space-prefixed (" A") variants and picks
-    whichever is a single-token encoding.  Falls back to the plain variant.
-    """
-    candidates = ["A", "B", "C", "D", "E"]
-    token_ids: dict[str, int] = {}
-
-    for letter in candidates:
-        plain_ids = tokenizer.encode(letter, add_special_tokens=False)
-        space_ids = tokenizer.encode(f" {letter}", add_special_tokens=False)
-
-        if len(plain_ids) == 1:
-            token_ids[letter] = plain_ids[0]
-        elif len(space_ids) == 1:
-            token_ids[letter] = space_ids[0]
-        else:
-            token_ids[letter] = plain_ids[0]
-
-    print("Answer token IDs:")
-    for letter, tid in token_ids.items():
-        decoded = tokenizer.decode([tid])
-        print(f"  {letter} → id={tid}  decoded={decoded!r}")
-
-    return token_ids
-```
+The resolution lives in [utils/model_registry.py](utils/model_registry.py) (`resolve_answer_token_ids`); `evaluation/evaluate.py` only delegates to it.
 
 ### Resolution Logic
 
-For each letter `L ∈ {A, B, C, D, E}`:
+Each model's `ModelSpec` selects one of two modes:
 
-1. Encode `L` standalone (e.g., `"A"`) → check if it's exactly **1 token** → use that ID.
-2. Otherwise encode `" L"` (e.g., `" A"`) → check if it's exactly 1 token → use that ID.
-3. Otherwise fall back to the first ID of the plain encoding (multi-token; rare on well-tested tokenizers).
+1. **`standalone`** (Llama-3.1-8B, Jais-2-8B, Fanar-1-9B, SILMA-9B, Qwen2.5-7B). For each letter `L`, encode `"L"`; if that is not exactly one token, encode `" L"`. The first variant that gives exactly one token is used.
+2. **`in_context`** (models added in revision 2). Encode `"### Answer:\n"` and `"### Answer:\nL"`; the second must equal the first plus exactly one token, and that token is used. This is the token the model actually sees at the answer position during training.
+
+In both modes the function **raises** if any letter does not resolve to a single token or if the five IDs are not distinct. There is no silent fallback to a multi-token encoding. The resolved IDs are printed and written to the W&B config (`answer_token_id_A` ... `answer_token_id_E`, `answer_token_resolution`).
+
+The two modes give the same IDs for BPE tokenizers. They differ for SentencePiece tokenizers: for ALLaM-7B the bare letter `"A"` encodes to the space-prefixed piece (id 395), while the token that follows the newline is id 63683.
 
 ### Why This Matters
 

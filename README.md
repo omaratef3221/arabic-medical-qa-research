@@ -1,8 +1,10 @@
 # LoRA vs. Full Fine-Tuning for Arabic Medical Question Answering
 
-**Experimental codebase for a NeurIPS 2026 submission.**
+**Experimental codebase for the paper _LoRA vs. Full Fine-Tuning for Arabic Medical Question Answering: A Systematic Comparison Across General-Purpose and Arabic-Centric Large Language Models_.**
 
-A complete two-stage fine-tuning pipeline comparing LoRA and full fine-tuning across Llama-3.1-8B and Jais-2-8B-Chat on Arabic medical multiple-choice QA, using log-probability evaluation on the MedAraBench benchmark.
+A two-stage fine-tuning pipeline comparing LoRA, QLoRA and full fine-tuning on Arabic medical multiple-choice QA, scored by answer-letter logits on the MedAraBench benchmark. The core study uses Llama-3.1-8B and Jais-2-8B-Chat; the revision experiments add Fanar-1-9B, SILMA-9B, Qwen2.5-7B, ALLaM-7B, AceGPT-v2-8B, Aya-Expanse-8B and Command-R7B-Arabic, two large zero-shot reference models, and 4-bit post-training quantization.
+
+> **Where to start:** `main.py` is the single entry point for one experiment. `scripts/run_revision.py` (revision 1) and `scripts/run_revision_r2.py` (revision 2) orchestrate the experiment matrices. Every run logs to Weights & Biases; see [Revision Experiments](#revision-experiments).
 
 ---
 
@@ -21,8 +23,10 @@ A complete two-stage fine-tuning pipeline comparing LoRA and full fine-tuning ac
 11. [Logging and Tracking](#logging-and-tracking)
 12. [Infrastructure](#infrastructure)
 13. [Usage](#usage)
-14. [Critical Bugs Fixed](#critical-bugs-fixed)
-15. [Reproducibility](#reproducibility)
+14. [Revision Experiments](#revision-experiments)
+15. [Test Questions That Also Occur in the Training Data](#test-questions-that-also-occur-in-the-training-data)
+16. [Critical Bugs Fixed](#critical-bugs-fixed)
+17. [Reproducibility](#reproducibility)
 
 ---
 
@@ -53,10 +57,10 @@ Each stage independently uses **LoRA** (parameter-efficient) or **full fine-tuni
 
 ```
 script/
-├── main.py                     # Pipeline orchestrator (CLI entry point)
-├── run.sh                      # Shell runner for sequential experiments
+├── main.py                     # Entry point for one experiment (train and/or evaluate)
+├── run.sh                      # Shell runner for the original 14 (+4 optional 70B) experiments
 ├── requirements.txt            # Python dependencies
-├── .env                        # Credentials (WANDB_API_KEY, HF_TOKEN) — not committed
+├── .env                        # Credentials (WANDB_API_KEY, WANDB_PROJECT, HF_TOKEN) — not committed
 │
 ├── configs/
 │   ├── lora.yaml               # LoRA hyperparameters + training config
@@ -64,36 +68,57 @@ script/
 │
 ├── data/
 │   ├── read_data.py            # Dataset loading (AraMed, MedAraBench)
-│   └── clean_data.py           # MedAraBench cleaning pipeline
+│   ├── clean_data.py           # MedAraBench cleaning pipeline
+│   └── leakage.py              # Train/test overlap detection and policy (allow / error / drop)
 │
 ├── train/
 │   ├── adaptation.py           # Stage 1: domain adaptation on AraMed
 │   └── finetuning.py           # Stage 2: task-specific fine-tuning on MedAraBench
 │
 ├── evaluation/
-│   └── evaluate.py             # Log-probability evaluation on MedAraBench test set
+│   └── evaluate.py             # Answer-letter-logit evaluation, extended metrics, prediction files
 │
 ├── utils/
-│   ├── get_model.py            # Model loading, LoRA application, checkpoint management
+│   ├── model_registry.py       # One ModelSpec per base model + answer-token resolution
+│   ├── get_model.py            # Loading (bf16 / NF4 / int8), LoRA, merging, GPU placement
 │   ├── prompt_template.py      # Prompt formatting for both datasets
 │   ├── metrics.py              # Accuracy, Macro F1, per-specialty metrics
+│   ├── eval_metrics.py         # Bootstrap CIs, ECE, Brier, NLL, tie rate
+│   ├── run_cost.py             # Wall time, GPU-hours, peak GPU memory, package versions
 │   ├── wandb_logger.py         # Weights & Biases logging utilities
-│   ├── hf_hub.py               # HuggingFace Hub upload utilities
+│   ├── hf_hub.py               # Hugging Face Hub upload utilities (optional)
 │   └── env_loader.py           # .env file parser for credentials
 │
+├── scripts/
+│   ├── common.py               # Run matrices, W&B skip logic, shared constants
+│   ├── run_revision.py         # Revision-1 orchestrator (seeds, LoRA sweep, QLoRA, new models, Stage-1 diagnostics)
+│   ├── run_revision_r2.py      # Revision-2 orchestrator (new models, large models, SILMA, quantization, report)
+│   ├── reinfer_all.py          # Inference-only prediction dumps for existing checkpoints
+│   ├── eval_stage1_checkpoints.py  # Stage-1-only evaluation + AraMed perplexity
+│   ├── stats.py                # Bootstrap CIs, McNemar tests, multi-seed aggregation
+│   ├── breakdowns.py           # Class-wise metrics, confusion matrices, accuracy by specialty / level
+│   ├── calibration.py          # ECE / Brier / NLL table and reliability diagrams
+│   ├── select_examples.py      # Fixed-rule selection of example questions
+│   ├── r2_ptq.py               # 4-bit post-training quantization (NF4, GPTQ, AWQ)
+│   ├── r2_report.py            # Revision-2 analysis run (tables, figures, LaTeX, report)
+│   └── make_paper_tables.py    # LaTeX tables from the prediction files
+│
 ├── slurm/
-│   ├── jobscript.sh            # Single-experiment SLURM submission
-│   ├── jobscript_4_gpu.sh      # Multi-experiment 4-GPU SLURM submission
-│   ├── job_array.sh            # Array job for parallel experiments
+│   ├── job_single.sh           # Single-experiment SLURM submission
+│   ├── job_array.sh            # Array job for the original experiments
+│   ├── jobscript_4_gpu.sh      # Two specific experiments on a 4-GPU node
+│   ├── revision_r1.sh          # Revision-1 orchestrator job
+│   ├── revision_r2.sh          # Revision-2 orchestrator job (everything on node-local scratch)
 │   └── logs/                   # SLURM stdout/stderr logs
 │
-└── Files/
-    └── datasets/
-        ├── AraMed Train.csv    # AraMed training set (~110K samples)
-        ├── AraMed Test.csv     # AraMed test set
-        ├── MedAraBench Train.csv  # MedAraBench training set (~19.9K raw)
-        └── MedAraBench Test.csv   # MedAraBench test set (~4,959 raw)
+├── results/                    # Generated LaTeX tables (statistics, full results, perplexity)
+│
+└── Files/datasets/             # Not committed
+    ├── AraMed/{Train,Test}.csv         # ~110K open-ended Arabic medical QA pairs
+    └── MedAraBench/{Train,Test}.csv    # 19,891 raw train / 4,959 raw test MCQs
 ```
+
+Per-question prediction files (`predictions/*.parquet`) and model outputs (`outputs/`) are not committed.
 
 ---
 
@@ -184,6 +209,26 @@ Garbage filtered out includes: Arabic medical text in answer field (e.g., `'ال
 | **Jais-2-8B-Chat** | 8B | GPT-style | Arabic-native, bilingual | `inceptionai/Jais-2-8B-Chat` |
 
 Both models load in **bfloat16** with `device_map="auto"`.
+
+### Model Registry (`utils/model_registry.py`)
+
+Every base model has one `ModelSpec` recording its loading quirks. Adding a model means adding one entry.
+
+| Short name | Hugging Face ID | Architecture | Notes |
+|---|---|---|---|
+| `llama-3.1-8b` | `meta-llama/Llama-3.1-8B` | Llama | base model, pad = eos |
+| `jais-2-8b-chat` | `inceptionai/Jais-2-8B-Chat` | Jais-2 | gated |
+| `fanar-1-9b-instruct` | `QCRI/Fanar-1-9B-Instruct` | Gemma-2 | eager attention, native pad token |
+| `silma-9b-instruct-v1.0` | `silma-ai/SILMA-9B-Instruct-v1.0` | Gemma-2 | eager attention, native pad token, 256k vocabulary |
+| `qwen2.5-7b-instruct` | `Qwen/Qwen2.5-7B-Instruct` | Qwen2 | |
+| `allam-7b-instruct-preview` | `humain-ai/ALLaM-7B-Instruct-preview` | Llama | SentencePiece-only tokenizer (needs `sentencepiece`) |
+| `acegpt-v2-8b-chat` | `FreedomIntelligence/AceGPT-v2-8B-Chat` | Llama | no chat template (not used by this protocol) |
+| `aya-expanse-8b` | `CohereLabs/aya-expanse-8b` | Cohere | gated |
+| `command-r7b-arabic` | `CohereLabs/c4ai-command-r7b-arabic-02-2025` | Cohere2 | gated |
+| `fanar-2-27b-instruct` | `QCRI/Fanar-2-27B-Instruct` | Gemma-3 | zero-shot reference only |
+| `acegpt-v2-32b-chat` | `FreedomIntelligence/AceGPT-v2-32B-Chat` | Llama | zero-shot reference only |
+
+All models are prompted with the same plain `### Question / ### Options / ### Answer` template; chat templates are never applied.
 
 ### Model Loading (`utils/get_model.py`)
 
@@ -322,7 +367,12 @@ Predicted answer = argmax over l in {A,B,C,D,E} of logit(token_id(l))
 
 ### Token ID Resolution
 
-The evaluator resolves answer token IDs for each tokenizer by trying both plain (`"A"`) and space-prefixed (`" A"`) encodings, selecting whichever produces a single token. Handles differences between Llama and Jais tokenizers.
+Answer-letter token IDs are resolved by `utils/model_registry.py:resolve_answer_token_ids`, which **raises** unless A–E map to five distinct single tokens (it never falls back silently). Two modes:
+
+- **`standalone`** (the five models of the original study and revision 1): encode the bare letter, trying `"A"` then `" A"`.
+- **`in_context`** (models added in revision 2): encode `"### Answer:\nA"` and take the last token, i.e. exactly the token the model sees at that position during training. This is required for SentencePiece tokenizers such as ALLaM-7B's, where the bare letter encodes to the space-prefixed piece (id 395 for "A") while the token that follows the newline is a different one (id 63683). For BPE tokenizers both modes give the same IDs.
+
+The resolved IDs are printed and stored in the W&B config of every run.
 
 ### Test Set Cleaning (post-bug-fix)
 
@@ -358,9 +408,25 @@ This ensures:
 
 Metrics computed using scikit-learn (`accuracy_score`, `f1_score(average='macro')`).
 
-### Predictions CSV
+### Extended Metrics (`utils/eval_metrics.py`)
 
-Per-sample predictions are saved to `outputs/{exp}/eval/predictions.csv` with `quoting=csv.QUOTE_ALL` to prevent Arabic question text containing commas from corrupting the CSV columns.
+Computed for every run from the five answer-letter logits and logged to W&B under `eval/`:
+
+| Metric | Definition |
+|--------|------------|
+| 95% bootstrap CIs | Accuracy and Macro F1, 1,000 resamples of the questions, seed 0 |
+| ECE | 15 equal-width bins on the max softmax probability over the five letters |
+| Brier score | Multi-class, mean over questions of the squared error of the probability vector |
+| NLL | Mean negative log probability of the gold letter |
+| Tie rate | Share of questions whose two largest logits are exactly equal (bf16 logits are coarse) |
+| Predicted-label distribution | Share of A / B / C / D / E predictions |
+
+### Prediction Files
+
+- `outputs/{exp}/eval/predictions.csv`: question text, reference, prediction (written with `quoting=csv.QUOTE_ALL`, because Arabic questions contain commas).
+- `{predictions_dir}/{run_name}.parquet`: one row per test question with `question_id, gold_label, pred_label, logit_A..logit_E, specialty, umbrella_specialty, level`. All statistical tests, calibration and breakdown scripts work from these files.
+- With `--log_predictions_artifact` the parquet is also stored in W&B as artifact `predictions-{run_name}` and as a `predictions` table.
+- With `--strict_test_set` the evaluator asserts the table is exactly the 4,761 cleaned test questions in canonical order.
 
 ---
 
@@ -524,7 +590,7 @@ The run name is set both via `wandb.init(name=...)` AND `os.environ["WANDB_NAME"
 
 ### HuggingFace Hub (`utils/hf_hub.py`)
 
-Checkpoints are automatically uploaded to HuggingFace Hub after each training stage:
+Checkpoints are uploaded to the Hugging Face Hub after each training stage when `HF_TOKEN` is valid and `--no_hub_upload` is not set (revision-2 runs never upload):
 
 - **Repo naming for Stage 1:** `{owner}/{model-short}-s1-{method}-aramed`
 - **Repo naming for Stage 2:** `{owner}/{model-short}-s1-{s1-method}-s2-{s2-method}-medarabench`
@@ -570,7 +636,7 @@ Loaded automatically by `utils/env_loader.py` at pipeline startup. Environment v
 
 **Single experiment:**
 ```bash
-sbatch slurm/jobscript.sh
+sbatch slurm/job_single.sh 1        # experiment number from run.sh
 ```
 
 **Multiple experiments on 4-GPU node:**
@@ -578,11 +644,7 @@ sbatch slurm/jobscript.sh
 sbatch slurm/jobscript_4_gpu.sh
 ```
 
-The `jobscript_4_gpu.sh` runs:
-- **Exp 4 & 8:** Full Stage 1 + LoRA Stage 2 (full train, both stages)
-- **Exps 1, 2, 3, 5, 6, 7:** Stage 2 retrain only, reusing Stage 1 from HuggingFace Hub
-- **Exps 9–12:** Baseline experiments (no Stage 1)
-- **Exps 13 & 14:** Zero-shot evaluation only
+`jobscript_4_gpu.sh` runs experiments 4 and 8 (Full Stage 1 → LoRA Stage 2). The revision matrices are submitted with `slurm/revision_r1.sh <phase>` and `slurm/revision_r2.sh <phase> <test_overlap_policy> [model]`.
 
 **Switch partition on the fly:**
 ```bash
@@ -681,6 +743,78 @@ python main.py \
 | `--max_train_samples` | `None` | Cap training set size |
 | `--max_eval_samples` | `None` | Cap validation/test set size |
 | `--dry_run` | `False` | Smoke test mode (100 train, 50 eval, 1 epoch, fp32) |
+| `--run_name` | derived | W&B run name, `{model}_s1-{stage1}_s2-{stage2}[_suffix]` |
+| `--wandb_tags` | `None` | Extra W&B tags, comma-separated |
+| `--seed`, `--learning_rate` | from YAML | Training overrides |
+| `--lora_r`, `--lora_alpha`, `--lora_dropout`, `--lora_target_modules` | from YAML | LoRA overrides |
+| `--qlora` | `False` | NF4 4-bit base + LoRA adapters + paged 8-bit AdamW (run must be named `_s2-qlora`) |
+| `--stage1_epochs`, `--stage2_epochs` | from YAML | Epoch overrides |
+| `--per_device_train_batch_size`, `--gradient_accumulation_steps` | from YAML | Batch split overrides (keep the product at 16) |
+| `--predictions_dir` | `predictions/` | Where the per-question parquet is written |
+| `--no_hub_upload` | `False` | Never upload checkpoints to the Hugging Face Hub |
+| `--no_checkpoints` | `False` | No intermediate checkpoints; LoRA adapters are merged in memory for evaluation |
+| `--inference_precision` | `bf16` | `bf16`, `int8` or `nf4` for evaluation-only runs |
+| `--max_memory_gib`, `--gpu0_max_memory_gib`, `--device_map` | `None`, `None`, `auto` | GPU-only memory caps; `--device_map sequential` enforces them exactly |
+| `--feasibility_first_n`, `--feasibility_max_hours` | `None`, `3.0` | Time the first N questions and only run the full test set if the projection fits |
+| `--test_overlap_policy` | `allow` | Training rows that are also test questions: `allow`, `error` or `drop` |
+| `--log_predictions_artifact`, `--strict_test_set` | `False` | See [Prediction Files](#prediction-files) |
+
+---
+
+## Revision Experiments
+
+Both orchestrators print a launch/skip plan with `--dry-run`, skip any configuration that already has a finished W&B run of the same name, and can be resubmitted at any time.
+
+### Revision 1 (`scripts/run_revision.py`, `slurm/revision_r1.sh`)
+
+| Phase | Content |
+|---|---|
+| `stats` | Per-question prediction dumps for existing checkpoints, bootstrap CIs, McNemar tests, breakdowns |
+| `seeds` | Seeds 1337 and 2024 for the four Stage-2-only configurations of Llama and Jais |
+| `sweep` | LoRA rank {8, 32, 64}, learning rate {1e-4, 4e-4}, dropout {0.0, 0.1}, attention-only targets, QLoRA |
+| `newmodels` | Fanar-1-9B, SILMA-9B, Qwen2.5-7B: zero-shot, Stage-2 LoRA, Stage-2 full |
+| `stage1diag` | Stage-1-only evaluation, AraMed perplexity before/after Stage 1, 3-epoch Stage-1 ablation |
+
+The LoRA configuration given to the added models is r = 64, alpha = 128, dropout 0.0, lr 2e-4, all linear layers.
+
+### Revision 2 (`scripts/run_revision_r2.py`, `slurm/revision_r2.sh`)
+
+| Phase | Content |
+|---|---|
+| `smoke` | End-to-end pipeline check, then 50-question checks of each new model (label distribution, answer tokens, LoRA target modules) |
+| `silma` | SILMA-9B full fine-tuning with enforced GPU placement (GPU 0 holds only the 256k-token embedding matrix); QLoRA only if full fine-tuning is infeasible |
+| `newmodels` | ALLaM-7B, AceGPT-v2-8B, Aya-Expanse-8B, Command-R7B-Arabic: zero-shot and Stage-2 LoRA (same configuration as above) |
+| `large` | Fanar-2-27B and AceGPT-v2-32B zero-shot: feasibility on 200 questions, then the full test set; bf16 → int8 → NF4 fallback |
+| `ptq` | 4-bit post-training quantization (bitsandbytes NF4, GPTQ, AWQ) of the best fine-tuned checkpoints (`scripts/r2_ptq.py`) |
+| `report` | One W&B run `revision-r2-report` with all tables, reliability diagrams, LaTeX files and the written report (`scripts/r2_report.py`) |
+
+```bash
+python scripts/run_revision_r2.py --phase all --dry-run          # plan only
+sbatch slurm/revision_r2.sh newmodels allow allam-7b-instruct-preview
+sbatch slurm/revision_r2.sh newmodels,large allow                # several phases in one job
+```
+
+**Storage rule.** Revision-2 jobs keep nothing on shared storage except code. The Hugging Face cache, outputs, merged or quantized models, prediction files and W&B staging all live on node-local scratch (`/scratch/r2_<jobid>`), each run is deleted as soon as it has been logged, and a `trap` removes the directory when the job ends. W&B is the system of record: every run stores its metrics, configuration, cost and the per-question predictions artifact.
+
+**Quantization tools.** The cluster's compute nodes run Amazon Linux 2 (glibc 2.26), for which PyTorch 2.6.0 is the newest release with wheels. Current GPT-QModel and llm-compressor need newer PyTorch, so the quantization phase uses the newest versions that run on PyTorch 2.6.0: `gptqmodel` 2.2.0 for GPTQ and `autoawq` 0.2.9 for AWQ. Both keep the 4-bit weights packed during inference. They are installed, together with Transformers 4.51.3, into a throw-away virtual environment on scratch; an equivalence check against the main environment (identical predictions on 500 questions) runs before any quantized number is trusted.
+
+---
+
+## Test Questions That Also Occur in the Training Data
+
+`question_id` is numbered per split, so it cannot be used to compare the splits. Comparing content shows that part of the cleaned MedAraBench test set also occurs in the cleaned training set:
+
+| Match between a test question and a training question | Test questions |
+|---|---|
+| Same question text and same options A–D in the same order | 487 (468 of them fall in the Stage-2 training split, seed 42) |
+| Same question text and same set of options, any order | 513 |
+| Same question text only | 810 |
+
+Fine-tuned models score much higher on these questions than on the rest, while zero-shot models score about the same on both, so fine-tuned accuracy on the full 4,761-question test set is higher than on the questions that do not occur in training.
+
+- `data/leakage.py` detects the overlap; `--test_overlap_policy` controls what Stage-2 training does with it. The default `allow` keeps the split of the published runs so that all runs remain comparable; `drop` removes the overlapping training rows; `error` aborts.
+- The revision-2 report (`scripts/r2_report.py`, table `leakage_sensitivity`) gives every run's accuracy on the full test set and on the questions that do not occur in the training data.
+- Quantization calibration data is drawn from the training split after removing every row that shares even the question text with a test question.
 
 ---
 
@@ -820,31 +954,32 @@ sft_config = SFTConfig(
 
 ### Random Seeds
 
-All experiments use `seed=42` for:
-- Model weight initialization (`transformers.set_seed()`)
-- Dataset splitting (train/validation)
-- Training data shuffling
+The default seed is 42 (`transformers.set_seed()`, the train/validation split and data shuffling). Revision 1 repeats the four Stage-2-only configurations of Llama and Jais with seeds 1337 and 2024 (`--seed`); note that the seed also determines the train/validation split. Bootstrap confidence intervals use fixed seeds (42 in `scripts/stats.py`, 0 in `utils/eval_metrics.py`).
 
 ### Software Versions
 
+Versions of the environment the reported runs were produced with (`medical_llm`, Python 3.10):
+
 | Package | Version |
 |---------|---------|
-| PyTorch | >= 2.1.0 |
-| Transformers | >= 4.40.0 |
-| PEFT | >= 0.10.0 |
+| PyTorch | 2.6.0 (CUDA 12.4) |
+| Transformers | 5.5.1 |
+| PEFT | 0.18.1 |
 | TRL | 1.0.0 |
-| bitsandbytes | >= 0.43.0 |
-| datasets | >= 2.18.0 |
-| accelerate | >= 0.28.0 |
-| scikit-learn | >= 1.4.0 |
+| bitsandbytes | 0.49.2 |
+| accelerate | 1.13.0 |
+| datasets | 4.8.4 |
+| tokenizers | 0.22.2 |
 | wandb | 0.18.7 (pinned) |
-| huggingface_hub | >= 0.23.0 |
-| Python | 3.10 |
+| sentencepiece | 0.2.0 (ALLaM-7B only; installed to scratch by `slurm/revision_r2.sh`) |
+
+`requirements.txt` lists minimum versions. Every revision-2 run records its exact package versions in its W&B config.
 
 **Notes:**
-- `wandb` pinned to 0.18.7 because 0.19+ requires a Go compiler for `wandb-core`
-- `flash-attn` is **NOT** used — the AWS cluster's glibc 2.31 is too old (flash-attn requires GLIBC 2.32+)
-- `pyarrow` should be installed via conda, not pip (avoids CMake 3.25 requirement)
+- `wandb` is pinned to 0.18.7 because 0.19+ requires a Go compiler for `wandb-core`.
+- `flash-attn` is **not** used: the cluster's glibc is too old for it. Gemma-family models use eager attention.
+- The cluster's glibc (2.26) also caps PyTorch at 2.6.0; see [Revision Experiments](#revision-experiments) for what that means for the quantization tools.
+- `pyarrow` should be installed via conda, not pip, on that cluster.
 
 ### Output Structure
 
