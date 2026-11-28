@@ -99,6 +99,16 @@ def collect_new_runs(tmp_dir: str) -> tuple[dict, dict, list]:
         summ = {k: v for k, v in run.summary.items()
                 if isinstance(v, (int, float, str, bool)) or v is None}
         record = {"id": run.id, "url": run.url, "summary": summ, "config": dict(run.config)}
+        if summ.get("equivalence/agreement") is not None:
+            for entry in all_runs:
+                if entry["id"] == run.id:
+                    entry["equivalence"] = {
+                        "agreement": summ["equivalence/agreement"],
+                        "questions": summ.get("equivalence/questions"),
+                        "passed": summ.get("equivalence/passed"),
+                        "env": {k: v for k, v in run.config.items() if k.startswith("pkg_")},
+                        "url": run.url}
+            continue
         if summ.get("eval/accuracy") is None:
             if summ.get("feasibility/practical") is False:
                 info[run.name] = record              # feasibility-only (impractical) run
@@ -530,6 +540,16 @@ def markdown_report(summary, ext, large, quant, mcn, leak, all_runs, info, notes
           f"- Estimated cost of that node time at {NODE_PRICE_USD_PER_HOUR} USD/h (g5.12xlarge on-demand "
           f"list price, an assumption): {all_h * NODE_PRICE_USD_PER_HOUR:.0f} USD. Node boot, model "
           "download and job overhead outside the W&B runs are not included here; see the notes below."]
+    L += ["", "## Environment equivalence (quantization env vs published env)", ""]
+    eq = [r["equivalence"] for r in all_runs if r.get("equivalence")]
+    if eq:
+        for e in eq:
+            L.append(f"- Qwen2.5-7B zero-shot, first {e['questions']} test questions: "
+                     f"{100 * e['agreement']:.2f}% identical predictions to the July run "
+                     f"({'passed' if e['passed'] else 'FAILED'} the 99% requirement); "
+                     f"torch {e['env'].get('pkg_torch')}, transformers {e['env'].get('pkg_transformers')}; {e['url']}")
+    else:
+        L.append("- No environment-equivalence run was logged (no second environment was used).")
     L += ["", "## Examples for the figure", "", f"Rule: {examples.get('rule', '')}", ""]
     for ex in examples.get("examples", []):
         L.append(f"- {ex['category']}: question_id {ex['question_id']} ({ex['n_candidates']} candidates)")
