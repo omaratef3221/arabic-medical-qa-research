@@ -156,13 +156,19 @@ def copy_base_tokenizer(model: str, target: str):
     4.51 of the quantization env (tokenizer_config schema changed).
     """
     from huggingface_hub import snapshot_download
+    import fnmatch
     snap = snapshot_download(repo_id=model, allow_patterns=TOKENIZER_PATTERNS)
     copied = []
     for name in sorted(os.listdir(snap)):
         srcp = os.path.join(snap, name)
-        if os.path.isfile(srcp):
+        # The snapshot folder can also contain the base model's weights and
+        # config (same file names as the fine-tuned checkpoint!) - copy
+        # tokenizer files only, never anything else.
+        if os.path.isfile(srcp) and any(fnmatch.fnmatch(name, pat) for pat in TOKENIZER_PATTERNS):
             shutil.copyfile(srcp, os.path.join(target, name))
             copied.append(name)
+    forbidden = [n for n in copied if n.endswith((".safetensors", ".bin")) or n in ("config.json", "generation_config.json")]
+    assert not forbidden, f"refusing to overwrite model files with base-model files: {forbidden}"
     if not any(n.startswith("tokenizer") for n in copied):
         raise RuntimeError(f"No tokenizer files found for {model} (got {copied})")
     print(f"[stage] base tokenizer files copied: {copied}")
@@ -257,6 +263,13 @@ def _calibration_texts(src: dict) -> list:
     return out
 
 
+def gptq_backend():
+    """Inference kernel for GPTQ. Both keep the weights packed. TORCH is the
+    pure-PyTorch reference kernel; TRITON is the JIT-compiled GPU kernel."""
+    from gptqmodel import BACKEND
+    return getattr(BACKEND, os.environ.get("R2_GPTQ_BACKEND", "TORCH"))
+
+
 def quantize_gptq(src: dict, out_dir: str) -> str:
     """GPTQ, 4-bit, group size 128, library defaults otherwise (gptqmodel 2.2.0)."""
     import torch
@@ -269,7 +282,7 @@ def quantize_gptq(src: dict, out_dir: str) -> str:
     texts = _calibration_texts(src)
     wandb_logger.update_config({
         "ptq_tool": f"gptqmodel=={gptqmodel.__version__}", "ptq_method": "gptq", "ptq_bits": 4,
-        "ptq_group_size": 128, "ptq_kernel": "TORCH (TorchQuantLinear)",
+        "ptq_group_size": 128, "ptq_kernel": f"gptqmodel {gptq_backend()}",
         "ptq_calibration_max_len": CALIBRATION_MAX_LEN,
         "ptq_quantize_config": str(qcfg)[:1500]})
     tok = AutoTokenizer.from_pretrained(bf16_dir(src["source_run"]), trust_remote_code=True)
@@ -339,7 +352,7 @@ def load_variant(src: dict, variant: str, model_dir: str):
     elif variant == "gptq4":
         # pure-PyTorch kernel: qweight stays packed, dequantised per forward
         from gptqmodel import BACKEND, GPTQModel
-        wrapper = GPTQModel.load(model_dir, device="cuda:0", backend=BACKEND.TORCH)
+        wrapper = GPTQModel.load(model_dir, device="cuda:0", backend=gptq_backend())
         model = wrapper.model
     else:
         # GEMM modules keep qweight/qzeros/scales packed; fuse_layers=False
@@ -449,7 +462,8 @@ def worker(source_key: str, variant: str, attempt: int):
             model=model, tokenizer=tokenizer, output_dir=os.path.join(out_dir, "eval"),
             batch_size=EVAL_BATCH_SIZE, run_name=run_name, predictions_dir=pred_dir,
             model_spec=get_spec(src["model"]), strict_test_set=not selftest,
-            max_samples=50 if selftest else None, log_predictions_to_wandb=not selftest,
+            max_samples=int(os.environ.get("R2_SELFTEST_QUESTIONS", "50")) if selftest else None,
+            log_predictions_to_wandb=not selftest,
             log_to_wandb=not selftest)
         ext = results["extended"]
         summary["ptq/peak_inference_mem_gib"] = round(torch.cuda.max_memory_allocated(0) / 1024 ** 3, 3)
@@ -466,6 +480,21 @@ def worker(source_key: str, variant: str, attempt: int):
                     raise RuntimeError(
                         f"{variant}: peak inference memory is {ratio:.0%} of bf16 - the weights "
                         f"do not stay packed during inference.")
+
+        if selftest:
+            keep = os.path.join(ptq_root(), src["source_run"], "selftest_preds")
+            os.makedirs(keep, exist_ok=True)
+            mine = pd.read_parquet(results["predictions_parquet"])
+            mine.to_parquet(os.path.join(keep, f"{variant}.parquet"))
+            ref16 = os.path.join(keep, "bf16.parquet")
+            if variant != "bf16" and os.path.isfile(ref16):
+                r = pd.read_parquet(ref16)
+                cols = [f"logit_{l}" for l in "ABCDE"]
+                print(f"SELFTEST {variant}: agreement with bf16 predictions = "
+                      f"{float((r['pred_label'].to_numpy() == mine['pred_label'].to_numpy()).mean()):.3f} | "
+                      f"mean |logit diff| = {float((r[cols].to_numpy() - mine[cols].to_numpy()).__abs__().mean()):.3f} | "
+                      f"finite logits = {bool(mine[cols].notna().all().all())} | "
+                      f"steady q/s = {ext['questions_per_second']:.2f}")
 
         # Agreement with the July predictions of the bf16 source run
         ref_path = os.path.join(PREDICTIONS_DIR, f"{src['source_run']}.parquet")
