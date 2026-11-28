@@ -628,23 +628,35 @@ def r2_smoke_models() -> list:
 def r2_silma_ladder() -> list:
     """
     Task 2: (rung label, spec). Effective batch 16, lr, epochs and seed are
-    identical on every rung; only the per-device batch / accumulation split,
-    the test-evaluation batch size and the GPU-0 memory cap change.
+    identical on every rung.
+
+    Rungs 1-3 of the original ladder all ran out of memory on 2026-11-28
+    (job 15385; failed W&B runs kept as evidence): rung 1 = Fanar's settings,
+    rung 2 = batch 2 x accum 8, rung 3 = batch 1 x accum 16 with GPU 0 capped
+    at 10 GiB. That cap did nothing: accelerate re-balanced the weights to the
+    same placement as rungs 1-2 (4.29 GiB on GPU 0 = embeddings + 7 layers).
+    GPU 0 holds the 256k-token embedding matrix (1.71 GiB), its gradient, its
+    optimizer state and the vocabulary-sized temporaries, so it needs real
+    headroom. The rungs below repeat rung 3 with a cap that is enforced
+    (device_map=sequential): GPU 0 keeps ONLY the embeddings, the 42 decoder
+    layers go 14 / 14 / 14 on GPUs 1-3.
     """
-    def spec(extra, note, eval_bs=16):
-        return R2RunSpec(run_name=SILMA_FULL_RUN, model=SILMA, stage2_method="full",
-                         phase="silma", extra_args=extra, eval_batch_size=eval_bs, note=note)
+    headroom = ["--max_memory_gib", "5.4", "--gpu0_max_memory_gib", "2.0",
+                "--device_map", "sequential"]
+
+    def spec(bs, accum, label, eval_bs):
+        return R2RunSpec(
+            run_name=SILMA_FULL_RUN, model=SILMA, stage2_method="full", phase="silma",
+            extra_args=["--per_device_train_batch_size", str(bs),
+                        "--gradient_accumulation_steps", str(accum)] + headroom +
+                       ["--run_note", f"silma-full {label}: batch {bs} x accum {accum}, GPU 0 holds "
+                                      f"only the embeddings (sequential max_memory 2.0/5.4/5.4/5.4 GiB)"],
+            eval_batch_size=eval_bs,
+            note=f"batch {bs} x accum {accum}, enforced max_memory map: GPU 0 = embeddings only")
     return [
-        ("rung1", spec(["--per_device_train_batch_size", "4", "--gradient_accumulation_steps", "4",
-                        "--run_note", "silma-full rung1: batch 4 x accum 4 (Fanar settings)"],
-                       "exactly Fanar's settings: bf16, 4 GPUs, batch 4 x accum 4, expandable_segments")),
-        ("rung2", spec(["--per_device_train_batch_size", "2", "--gradient_accumulation_steps", "8",
-                        "--run_note", "silma-full rung2: batch 2 x accum 8, eval batch 4"],
-                       "batch 2 x accum 8, evaluation batch size 4", eval_bs=4)),
-        ("rung3", spec(["--per_device_train_batch_size", "1", "--gradient_accumulation_steps", "16",
-                        "--max_memory_gib", "21", "--gpu0_max_memory_gib", "10",
-                        "--run_note", "silma-full rung3: batch 1 x accum 16, GPU0 capped at 10 GiB"],
-                       "batch 1 x accum 16, max_memory with headroom on GPU 0 (10 GiB)", eval_bs=4)),
+        ("rung3a", spec(4, 4, "rung3a", 16)),
+        ("rung3b", spec(2, 8, "rung3b", 4)),
+        ("rung3c", spec(1, 16, "rung3c", 4)),
     ]
 
 

@@ -47,12 +47,51 @@ def _nf4_config() -> BitsAndBytesConfig:
 #                  so nothing can be offloaded silently
 #   load_in_8bit - bitsandbytes int8 weights (inference-only fallback for the
 #                  large zero-shot models)
-LOAD_OPTIONS: dict = {"max_memory": None, "load_in_8bit": False}
+#   device_map   - "auto" (default: accelerate re-balances the weights evenly
+#                  over the GPUs, which silently overrides a looser max_memory
+#                  cap) or "sequential" (fill the GPUs in order up to exactly
+#                  the max_memory caps - the only way to really keep GPU 0 light)
+LOAD_OPTIONS: dict = {"max_memory": None, "load_in_8bit": False, "device_map": "auto"}
 
 
-def set_load_options(max_memory: dict | None = None, load_in_8bit: bool = False):
+def set_load_options(max_memory: dict | None = None, load_in_8bit: bool = False,
+                     device_map: str = "auto"):
     LOAD_OPTIONS["max_memory"] = max_memory
     LOAD_OPTIONS["load_in_8bit"] = load_in_8bit
+    LOAD_OPTIONS["device_map"] = device_map
+
+
+def placement_report(model) -> dict:
+    """Per-GPU summary of where the weights live: decoder layers, GiB of
+    parameters, and which device holds the embeddings / LM head."""
+    per_dev: dict = {}
+    for name, p in model.named_parameters():
+        d = str(p.device)
+        rec = per_dev.setdefault(d, {"params_gib": 0.0, "layers": set()})
+        rec["params_gib"] += p.numel() * p.element_size() / 1024 ** 3
+        parts = name.split(".")
+        if "layers" in parts:
+            i = parts.index("layers")
+            if i + 1 < len(parts) and parts[i + 1].isdigit():
+                rec["layers"].add(int(parts[i + 1]))
+    report = {d: {"params_gib": round(r["params_gib"], 2), "n_layers": len(r["layers"])}
+              for d, r in sorted(per_dev.items())}
+    try:
+        report["embeddings_on"] = str(model.get_input_embeddings().weight.device)
+    except Exception:
+        pass
+    return report
+
+
+def mark_model_parallel(model) -> bool:
+    """A model sharded over several GPUs by accelerate must never be wrapped
+    in nn.DataParallel by the Trainer; these are the flags the Trainer checks."""
+    devices = {str(p.device) for p in model.parameters()}
+    if len(devices) > 1:
+        model.is_parallelizable = True
+        model.model_parallel = True
+        return True
+    return False
 
 
 def build_max_memory(per_gpu_gib: float | None, gpu0_gib: float | None = None) -> dict | None:
@@ -84,7 +123,7 @@ def _from_pretrained_kwargs(model_name: str, load_in_4bit: bool) -> dict:
     """Assemble AutoModelForCausalLM.from_pretrained kwargs from the registry."""
     spec = get_spec(model_name)
     kwargs = {
-        "device_map": "auto",
+        "device_map": LOAD_OPTIONS["device_map"],
         "trust_remote_code": spec.trust_remote_code,
     }
     if spec.attn_implementation:

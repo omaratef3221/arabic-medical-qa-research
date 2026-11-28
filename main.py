@@ -176,6 +176,9 @@ def parse_args():
         help="Per-GPU max_memory cap in GiB (GPU-only map: no CPU/disk offload).")
     parser.add_argument("--gpu0_max_memory_gib", type=float, default=None,
         help="Lower cap for GPU 0 only (headroom for embeddings + their gradient).")
+    parser.add_argument("--device_map", default="auto", choices=["auto", "sequential"],
+        help="'sequential' fills the GPUs in order up to exactly the max_memory "
+             "caps; 'auto' re-balances evenly and ignores a looser cap.")
     parser.add_argument("--test_overlap_policy", default="allow",
         choices=["allow", "error", "drop"],
         help="Stage-2 training rows that are also test questions: allow "
@@ -254,7 +257,8 @@ def main():
 
     from utils.get_model import set_load_options, build_max_memory
     max_memory = build_max_memory(args.max_memory_gib, args.gpu0_max_memory_gib)
-    set_load_options(max_memory=max_memory, load_in_8bit=load_in_8bit)
+    set_load_options(max_memory=max_memory, load_in_8bit=load_in_8bit,
+                     device_map=args.device_map)
     if max_memory:
         print(f"max_memory (GPU only, no offload): {max_memory}")
 
@@ -298,6 +302,7 @@ def main():
             "inference_precision": inference_precision,
             "quantization": quantization,
             "max_memory": str(max_memory) if max_memory else None,
+            "device_map_strategy": args.device_map,
             "eval_batch_size": args.eval_batch_size,
             "test_overlap_policy": args.test_overlap_policy,
             "hub_upload": not args.no_hub_upload,
@@ -610,6 +615,16 @@ if __name__ == "__main__":
         main()
     except torch.OutOfMemoryError:
         traceback.print_exc()
+        try:
+            gib = 1024 ** 3
+            usage = {i: (round(torch.cuda.memory_allocated(i) / gib, 2),
+                         round(torch.cuda.max_memory_allocated(i) / gib, 2))
+                     for i in range(torch.cuda.device_count())}
+            print(f"OOM MEMORY (GiB allocated now, peak) per GPU: {usage}")
+            from utils import wandb_logger
+            wandb_logger.update_summary({"oom/memory_gib_per_gpu": str(usage)})
+        except Exception:
+            pass
         print("EXIT: CUDA out of memory", file=sys.stderr)
         sys.exit(EXIT_OOM)
     except (RuntimeError, ValueError) as e:

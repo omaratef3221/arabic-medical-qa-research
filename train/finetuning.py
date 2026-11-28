@@ -31,6 +31,8 @@ from utils.get_model import (
     merge_lora_and_save,
     count_trainable_parameters,
     _build_lora_config,
+    placement_report,
+    mark_model_parallel,
 )
 from utils.prompt_template import format_medarabench_sample
 from utils import wandb_logger
@@ -250,6 +252,11 @@ def run_task_finetuning(
         )
     print(f"  Sanity check PASSED\n")
 
+    placement = placement_report(model)
+    sharded = mark_model_parallel(model)
+    print(f"  Weight placement: {placement} | sharded over GPUs: {sharded}")
+    wandb_logger.update_config({"weight_placement": str(placement)})
+
     # The LoRA hyperparameters actually applied (after CLI overrides and any
     # per-architecture target-module mapping) - logged to W&B after training.
     peft_effective = None
@@ -339,6 +346,12 @@ def run_task_finetuning(
         for p in group["params"]
     )
     print(f"  Optimizer tracking: {optimizer_params:,} parameters")
+    print(f"  Trainer: is_model_parallel={getattr(trainer, 'is_model_parallel', None)} "
+          f"n_gpu={trainer.args.n_gpu} per_device_batch={sft_config.per_device_train_batch_size} "
+          f"accum={sft_config.gradient_accumulation_steps}")
+    if sharded and trainer.args.n_gpu > 1:
+        print("  WARNING: the model is sharded over several GPUs but the Trainer reports "
+              "n_gpu > 1 (it may wrap the model in nn.DataParallel).")
     assert optimizer_params > 0, (
         "Optimizer has no parameters to update! Stage 2 training would be a no-op."
     )
