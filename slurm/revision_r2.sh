@@ -55,6 +55,22 @@ cleanup() {
 trap cleanup EXIT
 trap 'echo "[signal] job interrupted"; exit 143' TERM INT
 
+# A cancelled job can be killed before its trap has finished (job 15388 left
+# 18 GB behind). Remove the scratch dirs of this revision's jobs that are no
+# longer in the queue.
+if command -v squeue >/dev/null 2>&1; then
+    for d in "$SCRATCH_BASE"/r2_*; do
+        [ -d "$d" ] || continue
+        id="${d##*/r2_}"
+        [ "$id" = "$SLURM_JOB_ID" ] && continue
+        case "$id" in *[!0-9]*) continue ;; esac
+        if ! squeue -h -j "$id" -o %T 2>/dev/null | grep -q .; then
+            echo "[sweep] removing stale scratch dir $d (job $id is not in the queue)"
+            rm -rf "$d"
+        fi
+    done
+fi
+
 mkdir -p "$R2_SCRATCH"/{hf/hub,outputs,predictions,wandb,tmp,pycache,cache}
 export HF_HOME="$R2_SCRATCH/hf"
 export HF_HUB_CACHE="$R2_SCRATCH/hf/hub"

@@ -459,6 +459,132 @@ def bf16_reference_memory(source_run: str):
         return None
 
 
+MEM_MEASUREMENT = ("v2: weights = allocated after loading (steady state); inference peak is "
+                   "measured from a reset after loading, so it excludes loading and quantization")
+
+
+def free_gpu_memory():
+    import gc
+    import torch
+    gc.collect()
+    torch.cuda.empty_cache()
+
+
+def load_and_evaluate(src: dict, variant: str, model_dir: str, run_name: str, out_dir: str,
+                      pred_dir: str, selftest: bool, log_wandb: bool):
+    """Load one variant on GPU 0, measure its memory, evaluate it.
+    Returns (summary fields, packed-weight report, evaluation results)."""
+    import torch
+    from utils.model_registry import get_spec
+    from evaluation.evaluate import run_evaluation
+
+    out = {}
+    free_gpu_memory()                      # nothing of the quantization step may linger
+    torch.cuda.reset_peak_memory_stats(0)
+    t0 = time.time()
+    model, tokenizer, packed = load_variant(src, variant, model_dir)
+    out["ptq/load_time_s"] = round(time.time() - t0, 1)
+    out["ptq/packed_weights_verified"] = bool(packed["packed"])
+    out["ptq/runtime"] = "transformers"
+    print(f"Packed-weight report ({variant}): {packed}")
+    if not packed["packed"]:
+        raise RuntimeError(f"{variant}: weights are NOT packed after loading "
+                           f"({packed['dense_float_matrices_over_4M']} dense float matrices).")
+    out["ptq/load_peak_mem_gib"] = round(torch.cuda.max_memory_allocated(0) / 1024 ** 3, 3)
+    free_gpu_memory()
+    out["ptq/weights_mem_gib"] = round(torch.cuda.memory_allocated(0) / 1024 ** 3, 3)
+    torch.cuda.reset_peak_memory_stats(0)
+
+    results = run_evaluation(
+        model=model, tokenizer=tokenizer, output_dir=os.path.join(out_dir, "eval"),
+        batch_size=EVAL_BATCH_SIZE, run_name=run_name, predictions_dir=pred_dir,
+        model_spec=get_spec(src["model"]), strict_test_set=not selftest,
+        max_samples=int(os.environ.get("R2_SELFTEST_QUESTIONS", "50")) if selftest else None,
+        log_predictions_to_wandb=log_wandb,
+        log_to_wandb=log_wandb)
+    out["ptq/peak_inference_mem_gib"] = round(torch.cuda.max_memory_allocated(0) / 1024 ** 3, 3)
+    out["ptq/questions_per_second"] = round(results["extended"]["questions_per_second"], 3)
+    out["ptq/mem_measurement"] = MEM_MEASUREMENT
+    return out, packed, results
+
+
+def finished_ptq_run(run_name: str):
+    import wandb
+    api = wandb.Api(timeout=60)
+    runs = [r for r in api.runs(f"{common.WANDB_ENTITY}/{common.WANDB_PROJECT}",
+                                filters={"display_name": run_name}) if r.state == "finished"]
+    return runs[0] if runs else None
+
+
+def needs_memory_remeasure(run_name: str) -> bool:
+    """
+    The first PTQ job (15391) took the inference peak from a counter that also
+    covered loading and, for NF4, the quantization that ran in the same
+    process. Where the logged "weights" figure is not below the logged
+    inference peak, the peak is a loading/quantization transient and not what
+    inference needs (Fanar NF4: 12.365 GiB for a 5.2 GB model).
+    """
+    try:
+        run = finished_ptq_run(run_name)
+        if run is None or run.summary.get("ptq/mem_measurement"):
+            return False
+        w, p = run.summary.get("ptq/weights_mem_gib"), run.summary.get("ptq/peak_inference_mem_gib")
+        return w is not None and p is not None and float(w) >= float(p) - 1e-6
+    except Exception as e:
+        print(f"WARNING: could not check the memory fields of {run_name}: {e}")
+        return False
+
+
+def remeasure_memory(source_key: str, variant: str):
+    """
+    Measure the memory of an already logged variant again (v2 method) and
+    correct the memory fields of its finished W&B run. Nothing else in the run
+    is changed: accuracy, predictions and the artifact stay as logged, and the
+    re-measured model must reproduce the logged accuracy. The original values
+    are kept in the summary under *_v1 keys.
+    """
+    src = resolve_source(source_key)
+    run_name = f"{src['source_run']}_ptq-{variant}"
+    run = finished_ptq_run(run_name)
+    if run is None:
+        raise RuntimeError(f"{run_name}: no finished W&B run to correct")
+    model_dir = bf16_dir(src["source_run"]) if variant == "bf16" else variant_dir(src["source_run"], variant)
+    out_dir = os.path.join(r2_scratch(), "outputs", run_name + "_remeasure")
+    pred_dir = os.path.join(r2_scratch(), "predictions_remeasure")
+    try:
+        if variant != "bf16":
+            shutil.rmtree(model_dir, ignore_errors=True)
+            os.makedirs(model_dir, exist_ok=True)
+            QUANTIZERS[variant](src, model_dir)
+        measured, _, results = load_and_evaluate(src, variant, model_dir, run_name, out_dir,
+                                                 pred_dir, selftest=False, log_wandb=False)
+        logged_acc = float(run.summary.get("eval/accuracy"))
+        if abs(results["accuracy"] - logged_acc) > 0.002:
+            raise RuntimeError(f"{run_name}: the re-measured model scores {results['accuracy']:.4f}, "
+                               f"the logged run {logged_acc:.4f} - not the same model, nothing corrected")
+        update = {"ptq/weights_mem_gib_v1": run.summary.get("ptq/weights_mem_gib"),
+                  "ptq/peak_inference_mem_gib_v1": run.summary.get("ptq/peak_inference_mem_gib"),
+                  "ptq/mem_ratio_vs_bf16_v1": run.summary.get("ptq/mem_ratio_vs_bf16"),
+                  "ptq/weights_mem_gib": measured["ptq/weights_mem_gib"],
+                  "ptq/load_peak_mem_gib": measured["ptq/load_peak_mem_gib"],
+                  "ptq/peak_inference_mem_gib": measured["ptq/peak_inference_mem_gib"],
+                  "ptq/mem_measurement": MEM_MEASUREMENT + " (re-measured in job "
+                                         f"{os.environ.get('SLURM_JOB_ID')}; accuracy reproduced: "
+                                         f"{results['accuracy']:.4f})",
+                  "cost/eval_peak_mem_gib_total": measured["ptq/peak_inference_mem_gib"],
+                  "cost/peak_mem_gib_total": measured["ptq/peak_inference_mem_gib"]}
+        ref_mem = bf16_reference_memory(src["source_run"]) if variant != "bf16" else None
+        if ref_mem:
+            update["ptq/mem_ratio_vs_bf16"] = round(measured["ptq/peak_inference_mem_gib"] / ref_mem, 3)
+        run.summary.update(update)
+        print(f"PTQ MEMORY CORRECTED {run_name}: {json.dumps(update)}")
+    finally:
+        shutil.rmtree(out_dir, ignore_errors=True)
+        shutil.rmtree(pred_dir, ignore_errors=True)
+        if variant != "bf16":
+            shutil.rmtree(model_dir, ignore_errors=True)
+
+
 def worker(source_key: str, variant: str, attempt: int):
     import torch
     import pandas as pd
@@ -498,32 +624,13 @@ def worker(source_key: str, variant: str, attempt: int):
             t0 = time.time()
             QUANTIZERS[variant](src, model_dir)
             summary["ptq/quantization_wall_time_s"] = round(time.time() - t0, 1)
-            torch.cuda.empty_cache()
         summary["ptq/model_size_gb"] = round(du_gb(model_dir), 3)
 
-        run_cost.reset_gpu_peaks()
-        t0 = time.time()
-        model, tokenizer, packed = load_variant(src, variant, model_dir)
-        summary["ptq/load_time_s"] = round(time.time() - t0, 1)
-        summary["ptq/packed_weights_verified"] = bool(packed["packed"])
-        summary["ptq/runtime"] = "transformers"
+        measured, packed, results = load_and_evaluate(src, variant, model_dir, run_name, out_dir,
+                                                      pred_dir, selftest, log_wandb=not selftest)
         wandb_logger.update_config({"packed_weight_report": json.dumps(packed)})
-        print(f"Packed-weight report ({variant}): {packed}")
-        if not packed["packed"]:
-            raise RuntimeError(f"{variant}: weights are NOT packed after loading "
-                               f"({packed['dense_float_matrices_over_4M']} dense float matrices).")
-        summary["ptq/weights_mem_gib"] = round(torch.cuda.max_memory_allocated(0) / 1024 ** 3, 3)
-
-        results = run_evaluation(
-            model=model, tokenizer=tokenizer, output_dir=os.path.join(out_dir, "eval"),
-            batch_size=EVAL_BATCH_SIZE, run_name=run_name, predictions_dir=pred_dir,
-            model_spec=get_spec(src["model"]), strict_test_set=not selftest,
-            max_samples=int(os.environ.get("R2_SELFTEST_QUESTIONS", "50")) if selftest else None,
-            log_predictions_to_wandb=not selftest,
-            log_to_wandb=not selftest)
+        summary.update(measured)
         ext = results["extended"]
-        summary["ptq/peak_inference_mem_gib"] = round(torch.cuda.max_memory_allocated(0) / 1024 ** 3, 3)
-        summary["ptq/questions_per_second"] = round(ext["questions_per_second"], 3)
 
         # Inference must run on the packed 4-bit weights: memory well below bf16
         if variant != "bf16" and not selftest:
@@ -671,11 +778,12 @@ def tool_supports(model_type: str) -> bool:
 # Driver
 # ---------------------------------------------------------------------------
 
-def run_worker(source_key: str, variant: str, attempt: int) -> int:
+def run_worker(source_key: str, variant: str, attempt: int, remeasure: bool = False) -> int:
     env = dict(os.environ, CUDA_VISIBLE_DEVICES="0", R2_ENV_NAME="medical_llm_r2 (venv on scratch)")
-    cmd = [worker_python(), os.path.abspath(__file__), "--worker",
+    cmd = [worker_python(), os.path.abspath(__file__), "--remeasure" if remeasure else "--worker",
            "--source", source_key, "--variant", variant, "--attempt", str(attempt)]
-    print(f"\n{'=' * 70}\n{source_key} / {variant} (attempt {attempt})\n{'=' * 70}")
+    label = "memory re-measurement of the logged run" if remeasure else f"attempt {attempt}"
+    print(f"\n{'=' * 70}\n{source_key} / {variant} ({label})\n{'=' * 70}")
     return subprocess.run(cmd, cwd=PROJECT_ROOT, env=env).returncode
 
 
@@ -683,7 +791,9 @@ def drive_source(source_key: str, variants: list, failures: list) -> bool:
     """Returns False when the source had to be abandoned (bf16 reference failed)."""
     src = resolve_source(source_key)
     names = {v: f"{src['source_run']}_ptq-{v}" for v in variants}
-    if all(r2_run_status(n)[0] for n in names.values()):
+    remeasure = [v for v in variants
+                 if r2_run_status(names[v])[0] and needs_memory_remeasure(names[v])]
+    if all(r2_run_status(n)[0] for n in names.values()) and not remeasure:
         for n in names.values():
             print(f"SKIP (exists): {n}")
         return True
@@ -696,7 +806,12 @@ def drive_source(source_key: str, variants: list, failures: list) -> bool:
             return False
         for variant in variants:
             if r2_run_status(names[variant])[0]:
-                print(f"SKIP (exists): {names[variant]}")
+                if variant in remeasure:
+                    if run_worker(source_key, variant, 1, remeasure=True) != 0:
+                        failures.append(f"{names[variant]} (memory re-measurement failed; "
+                                        f"the logged run is unchanged)")
+                else:
+                    print(f"SKIP (exists): {names[variant]}")
                 continue
             ok = False
             for attempt in (1, 2):
@@ -733,6 +848,8 @@ def main():
     parser.add_argument("--sources", default="qwen,jais")
     parser.add_argument("--variants", default=",".join(VARIANTS))
     parser.add_argument("--worker", action="store_true")
+    parser.add_argument("--remeasure", action="store_true",
+                        help="Re-measure the memory of an already logged variant (internal).")
     parser.add_argument("--stage-only", action="store_true")
     parser.add_argument("--equivalence", action="store_true")
     parser.add_argument("--selftest", action="store_true")
@@ -743,6 +860,9 @@ def main():
 
     if args.worker:
         worker(args.source, args.variant, args.attempt)
+        return
+    if args.remeasure:
+        remeasure_memory(args.source, args.variant)
         return
     if args.stage_only:
         stage_source(resolve_source(args.source))
