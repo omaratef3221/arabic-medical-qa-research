@@ -29,6 +29,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import common  # noqa: E402
@@ -116,6 +117,18 @@ def gpu_report():
 # Execution
 # ---------------------------------------------------------------------------
 
+def wait_until_logged(run_name: str, timeout_s: int = 420) -> tuple[bool, str]:
+    """The W&B API lags a few seconds behind a run that has just finished:
+    poll until the run shows as finished with its metrics (or time out)."""
+    deadline = time.time() + timeout_s
+    while True:
+        fetch_wandb_runs(force=True)
+        done, reason = r2_run_status(run_name)
+        if done or time.time() > deadline:
+            return done, reason
+        time.sleep(20)
+
+
 def describe(spec: R2RunSpec, policy) -> str:
     return "python main.py " + " ".join(spec.main_py_args(policy))
 
@@ -136,8 +149,11 @@ def launch(spec: R2RunSpec, args, failures: list) -> tuple[bool, int]:
     finally:
         cleanup_run(spec)
         print(f"  [cleanup] removed {spec.output_dir} and its prediction files")
-    fetch_wandb_runs(force=True)
-    done, reason = r2_run_status(spec.run_name)
+    if rc == 0:
+        done, reason = wait_until_logged(spec.run_name)
+    else:
+        fetch_wandb_runs(force=True)
+        done, reason = r2_run_status(spec.run_name)
     if rc != 0 or not done:
         kind = {EXIT_OOM: "CUDA out of memory", EXIT_DOES_NOT_FIT: "does not fit without offload"}.get(rc, "error")
         print(f"FAILED: {spec.run_name} (exit {rc}: {kind}; finished in W&B: {done})")
@@ -230,14 +246,23 @@ def pipeline_check(args, results, failures):
         failures.append("pipeline_check")
         return False
     import wandb
-    api = wandb.Api(timeout=60)
-    runs = [r for r in api.runs(f"{common.WANDB_ENTITY}/{project}",
-                                filters={"display_name": run_name})]
-    if not runs:
+    run = None
+    deadline = time.time() + 420
+    while True:      # the API lags a few seconds behind a run that just finished
+        api = wandb.Api(timeout=60)
+        runs = [r for r in api.runs(f"{common.WANDB_ENTITY}/{project}",
+                                    filters={"display_name": run_name})]
+        if runs:
+            run = api.run(f"{common.WANDB_ENTITY}/{project}/{runs[0].id}")
+            if run.state == "finished" and run.summary.get("r2/complete") is not None:
+                break
+        if time.time() > deadline:
+            break
+        time.sleep(20)
+    if run is None:
         print("PIPELINE CHECK FAILED: run not found in W&B")
         failures.append("pipeline_check")
         return False
-    run = api.run(f"{common.WANDB_ENTITY}/{project}/{runs[0].id}")
     summ, cfg = run.summary, run.config
     need_summary = ["eval/accuracy", "eval/macro_f1", "eval/acc_ci_lo", "eval/f1_ci_hi", "eval/ece",
                     "eval/brier", "eval/nll", "eval/tie_rate", "eval/pred_share_A",

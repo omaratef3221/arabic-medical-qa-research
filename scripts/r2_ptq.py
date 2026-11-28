@@ -537,8 +537,14 @@ def drive_source(source_key: str, variants: list, failures: list) -> bool:
             ok = False
             for attempt in (1, 2):
                 rc = run_worker(source_key, variant, attempt)
-                fetch_wandb_runs(force=True)
-                if rc == 0 and r2_run_status(names[variant])[0]:
+                logged = False
+                for _ in range(21 if rc == 0 else 1):     # W&B API lag after a finished run
+                    fetch_wandb_runs(force=True)
+                    logged = r2_run_status(names[variant])[0]
+                    if logged or rc != 0:
+                        break
+                    time.sleep(20)
+                if rc == 0 and logged:
                     ok = True
                     break
                 print(f"{names[variant]}: attempt {attempt} failed (exit {rc})")
