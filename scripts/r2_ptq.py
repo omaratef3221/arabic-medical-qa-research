@@ -144,6 +144,30 @@ def stage_base_model(model: str):
         subprocess.run(["cp", "-a", src, dst], check=True)
 
 
+TOKENIZER_PATTERNS = ["tokenizer*", "special_tokens_map.json", "vocab*", "merges.txt",
+                      "added_tokens.json", "chat_template*", "*.model"]
+
+
+def copy_base_tokenizer(model: str, target: str):
+    """
+    Put the ORIGINAL tokenizer files of the base model next to the staged
+    weights. Fine-tuning never changed the tokenizer, and the copies written
+    by transformers 5.x during training cannot be read by the transformers
+    4.51 of the quantization env (tokenizer_config schema changed).
+    """
+    from huggingface_hub import snapshot_download
+    snap = snapshot_download(repo_id=model, allow_patterns=TOKENIZER_PATTERNS)
+    copied = []
+    for name in sorted(os.listdir(snap)):
+        srcp = os.path.join(snap, name)
+        if os.path.isfile(srcp):
+            shutil.copyfile(srcp, os.path.join(target, name))
+            copied.append(name)
+    if not any(n.startswith("tokenizer") for n in copied):
+        raise RuntimeError(f"No tokenizer files found for {model} (got {copied})")
+    print(f"[stage] base tokenizer files copied: {copied}")
+
+
 def stage_source(src: dict):
     """Materialise the source run as a plain bf16 HF checkpoint on scratch."""
     import torch
@@ -160,7 +184,7 @@ def stage_source(src: dict):
         from utils.get_model import dtype_kwarg
         model = AutoModelForCausalLM.from_pretrained(src["model"], **{dtype_kwarg(): torch.bfloat16})
         model.save_pretrained(target)
-        AutoTokenizer.from_pretrained(src["model"]).save_pretrained(target)
+        copy_base_tokenizer(src["model"], target)
         return target
     ckpt = common.resolve_checkpoint_dir(src["source_run"], "stage2")
     if ckpt is None:
@@ -175,13 +199,15 @@ def stage_source(src: dict):
         base = AutoModelForCausalLM.from_pretrained(src["model"], **_from_pretrained_kwargs(src["model"], False))
         merged = PeftModel.from_pretrained(base, ckpt).merge_and_unload()
         merged.save_pretrained(target)
-        AutoTokenizer.from_pretrained(ckpt, trust_remote_code=True).save_pretrained(target)
+        copy_base_tokenizer(src["model"], target)
         del merged, base
         torch.cuda.empty_cache()
     else:
         print(f"[stage] copying full checkpoint {ckpt} to scratch (intermediate checkpoints excluded)")
         subprocess.run(["rsync", "-a", "--exclude", "checkpoint-*", "--exclude", "runs",
                         ckpt.rstrip("/") + "/", target + "/"], check=True)
+        stage_base_model(src["model"])
+        copy_base_tokenizer(src["model"], target)
     print(f"[stage] bf16 checkpoint ready: {target} ({du_gb(target):.1f} GB, "
           f"trust_remote_code={spec.trust_remote_code})")
     return target
@@ -190,6 +216,14 @@ def stage_source(src: dict):
 # ---------------------------------------------------------------------------
 # Quantizers. Each returns the directory of the saved quantized model.
 # ---------------------------------------------------------------------------
+
+def copy_tokenizer_files(src_dir: str, dst_dir: str):
+    import fnmatch
+    for name in os.listdir(src_dir):
+        if any(fnmatch.fnmatch(name, pat) for pat in TOKENIZER_PATTERNS) \
+                and os.path.isfile(os.path.join(src_dir, name)):
+            shutil.copyfile(os.path.join(src_dir, name), os.path.join(dst_dir, name))
+
 
 def quantize_nf4(src: dict, out_dir: str) -> str:
     """bitsandbytes NF4 4-bit + double quantization (same config as QLoRA)."""
@@ -204,7 +238,7 @@ def quantize_nf4(src: dict, out_dir: str) -> str:
         kwargs["attn_implementation"] = spec.attn_implementation
     model = AutoModelForCausalLM.from_pretrained(bf16_dir(src["source_run"]), **kwargs)
     model.save_pretrained(out_dir)
-    AutoTokenizer.from_pretrained(bf16_dir(src["source_run"]), trust_remote_code=True).save_pretrained(out_dir)
+    copy_tokenizer_files(bf16_dir(src["source_run"]), out_dir)
     del model
     torch.cuda.empty_cache()
     return out_dir
@@ -242,7 +276,7 @@ def quantize_gptq(src: dict, out_dir: str) -> str:
     model = GPTQModel.load(bf16_dir(src["source_run"]), qcfg)
     model.quantize(texts, batch_size=1, tokenizer=tok, backend=BACKEND.TORCH)
     model.save(out_dir)
-    tok.save_pretrained(out_dir)
+    copy_tokenizer_files(bf16_dir(src["source_run"]), out_dir)
     del model
     torch.cuda.empty_cache()
     return out_dir
@@ -272,7 +306,7 @@ def quantize_awq(src: dict, out_dir: str) -> str:
     model.quantize(tok, quant_config=quant_config, calib_data=texts,
                    max_calib_samples=len(texts), max_calib_seq_len=CALIBRATION_MAX_LEN)
     model.save_quantized(out_dir)
-    tok.save_pretrained(out_dir)
+    copy_tokenizer_files(bf16_dir(src["source_run"]), out_dir)
     del model
     torch.cuda.empty_cache()
     return out_dir
