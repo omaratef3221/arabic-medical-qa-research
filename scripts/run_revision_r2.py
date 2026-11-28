@@ -495,7 +495,9 @@ PHASE_FUNCS = {"preflight": phase_preflight, "smoke": phase_smoke, "silma": phas
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--phase", choices=PHASES, required=True)
+    parser.add_argument("--phase", required=True,
+                        help=f"One of {PHASES}, or a comma-separated list (the cluster allows "
+                             f"only two queued jobs per user, so phases can share a job).")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--only", default=None, help="Restrict to one model short name.")
     parser.add_argument("--eval_batch_size", type=int, default=16)
@@ -506,7 +508,10 @@ def main():
                         help="Also run Stage-2 full fine-tuning for the four new 7-9B models.")
     args = parser.parse_args()
 
-    phases = PHASES[:-1] if args.phase == "all" else [args.phase]
+    phases = PHASES[:-1] if args.phase == "all" else [p for p in args.phase.split(",") if p]
+    unknown = [p for p in phases if p not in PHASES[:-1]]
+    if unknown:
+        parser.error(f"unknown phase(s) {unknown}; choose from {PHASES}")
     if not args.dry_run:
         if any(p in TRAINING_PHASES for p in phases) and args.test_overlap_policy is None:
             sys.exit("--test_overlap_policy is required for training phases.")
