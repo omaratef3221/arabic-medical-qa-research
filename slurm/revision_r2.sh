@@ -45,10 +45,14 @@ case "$(df -P "$SCRATCH_BASE" | tail -1 | awk '{print $1}')" in
     *:*) echo "FATAL: $SCRATCH_BASE is a network filesystem"; exit 1 ;;
 esac
 export R2_SCRATCH="$SCRATCH_BASE/r2_${SLURM_JOB_ID}"
+R2_START_MARK="$(mktemp)"   # timestamp reference; only files newer than this are this job's
 
 cleanup() {
     echo "[cleanup] removing $R2_SCRATCH"
     rm -rf "$R2_SCRATCH"
+    # GPT-QModel writes a gptq_log_*.log into the working directory (the repo)
+    find . -maxdepth 1 -type f -name 'gptq_log_*.log' -newer "$R2_START_MARK" -delete 2>/dev/null
+    rm -f "$R2_START_MARK"
     echo "[cleanup] scratch after cleanup:"; df -h "$SCRATCH_BASE" | tail -1
     ls -A "$SCRATCH_BASE" 2>/dev/null | grep -c '^r2_' | sed 's/^/[cleanup] r2_* dirs left on scratch: /'
 }

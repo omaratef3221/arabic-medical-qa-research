@@ -794,9 +794,39 @@ sbatch slurm/revision_r2.sh newmodels allow allam-7b-instruct-preview
 sbatch slurm/revision_r2.sh newmodels,large allow                # several phases in one job
 ```
 
+The report is built on any machine with W&B access; nothing is trained:
+
+```bash
+python scripts/r2_report.py --preview --keep_dir /tmp/r2_preview   # build everything, log nothing
+python scripts/r2_report.py --notes_file notes.md --node_hours 16.58
+```
+
+**Results of revision 2.** All 19 planned runs finished; the report run `revision-r2-report` in W&B holds every table, the reliability diagrams, the LaTeX files and the written report. Accuracy on the 4,761-question test set (95% bootstrap CI):
+
+| Model | Zero-shot | Stage-2 LoRA | Stage-2 full |
+|---|---|---|---|
+| ALLaM-7B-Instruct-preview | 45.07 [43.67, 46.55] | 56.56 [55.16, 57.89] | not run |
+| AceGPT-v2-8B-Chat | 40.05 [38.63, 41.48] | 54.97 [53.62, 56.37] | not run |
+| Aya-Expanse-8B | 39.82 [38.54, 41.23] | 53.88 [52.45, 55.26] | not run |
+| Command-R7B-Arabic | 40.79 [39.26, 42.20] | 55.83 [54.51, 57.17] | not run |
+| SILMA-9B-Instruct | 43.81 [42.39, 45.28] (July) | 57.03 [55.68, 58.39] (July) | 55.32 [53.98, 56.67] |
+| Fanar-2-27B-Instruct | 52.97 [51.52, 54.42] | not run | not run |
+| AceGPT-v2-32B-Chat | 46.82 [45.37, 48.33] | not run | not run |
+
+| 4-bit quantization of the LoRA checkpoint | bf16 | NF4 | GPTQ | AWQ |
+|---|---|---|---|---|
+| Qwen2.5-7B: accuracy % | 59.90 | 58.33 | 57.76 | 57.93 |
+| Qwen2.5-7B: peak inference memory, GiB | 16.4 | 7.4 | 7.4 | 7.1 |
+| Fanar-1-9B: accuracy % | 57.32 | 57.26 | 57.24 | 57.21 |
+| Fanar-1-9B: peak inference memory, GiB | 18.9 | 7.4 | 7.4 | 7.4 |
+
+- SILMA-9B full fine-tuning needs `--device_map embeddings_first`: GPU 0 holds only the 256k-token embedding matrix and the tied LM head, and the 42 decoder layers are split over GPUs 1-3. With `auto` or capped `sequential` placement it runs out of memory.
+- Both large models run zero-shot in bf16 across the four 24 GiB GPUs (58 and 67 GiB peak, about 11 minutes for the test set).
+- The three quantization methods cost Fanar about 0.1 points (not significant) and Qwen 1.6 to 2.1 points (significant).
+
 **Storage rule.** Revision-2 jobs keep nothing on shared storage except code. The Hugging Face cache, outputs, merged or quantized models, prediction files and W&B staging all live on node-local scratch (`/scratch/r2_<jobid>`), each run is deleted as soon as it has been logged, and a `trap` removes the directory when the job ends. W&B is the system of record: every run stores its metrics, configuration, cost and the per-question predictions artifact.
 
-**Quantization tools.** The cluster's compute nodes run Amazon Linux 2 (glibc 2.26), for which PyTorch 2.6.0 is the newest release with wheels. Current GPT-QModel and llm-compressor need newer PyTorch, so the quantization phase uses the newest versions that run on PyTorch 2.6.0: `gptqmodel` 2.2.0 for GPTQ and `autoawq` 0.2.9 for AWQ. Both keep the 4-bit weights packed during inference. They are installed, together with Transformers 4.51.3, into a throw-away virtual environment on scratch; an equivalence check against the main environment (identical predictions on 500 questions) runs before any quantized number is trusted.
+**Quantization tools.** The cluster's compute nodes run Amazon Linux 2 (glibc 2.26), for which PyTorch 2.6.0 is the newest release with wheels. Current GPT-QModel and llm-compressor need newer PyTorch, so the quantization phase uses the newest versions that run on PyTorch 2.6.0: `gptqmodel` 2.2.0 for GPTQ and `autoawq` 0.2.9 for AWQ. Both keep the 4-bit weights packed during inference. They are installed, together with Transformers 4.51.3, into a throw-away virtual environment on scratch; an equivalence check against the main environment (identical predictions on 500 questions) runs before any quantized number is trusted. Two safeguards in `scripts/r2_ptq.py` matter when the two Transformers versions are mixed: a checkpoint saved by Transformers 5.x gets the base model's original `config.json` back before 4.51 reads it (5.x writes `rope_parameters`, which 4.51 ignores, silently changing Qwen's positional encoding), and the merged bf16 checkpoint must reproduce the source run's accuracy before anything is quantized. Memory is reported as weights after loading and as the peak during inference, with the peak counter reset after loading.
 
 ---
 

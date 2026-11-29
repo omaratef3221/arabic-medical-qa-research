@@ -19,7 +19,7 @@ Logged to W&B
 
 Usage
   python scripts/r2_report.py --dry-run
-  python scripts/r2_report.py [--notes_file notes.md] [--no_wandb]
+  python scripts/r2_report.py [--notes_file notes.md] [--preview | --no_wandb]
 """
 
 import argparse
@@ -297,7 +297,8 @@ def quantization_table(all_preds, info, metrics) -> pd.DataFrame:
                          "accuracy": m["accuracy"], "acc_ci_lo": m["acc_ci_lo"],
                          "acc_ci_hi": m["acc_ci_hi"], "macro_f1": m["macro_f1"],
                          "f1_ci_lo": m["f1_ci_lo"], "f1_ci_hi": m["f1_ci_hi"]})
-        for name, rec in sorted(info.items()):
+        order = {"bf16": 0, "nf4": 1, "gptq4": 2, "awq4": 3}
+        for name, rec in sorted(info.items(), key=lambda kv: (order.get(kv[0].split("_ptq-")[-1], 9), kv[0])):
             if not name.startswith(src + "_ptq-") or name not in all_preds:
                 continue
             m, s = metrics[name], rec["summary"]
@@ -305,7 +306,13 @@ def quantization_table(all_preds, info, metrics) -> pd.DataFrame:
                          "accuracy": m["accuracy"], "acc_ci_lo": m["acc_ci_lo"],
                          "acc_ci_hi": m["acc_ci_hi"], "macro_f1": m["macro_f1"],
                          "f1_ci_lo": m["f1_ci_lo"], "f1_ci_hi": m["f1_ci_hi"],
+                         "agreement_with_source_run": s.get("ptq/agreement_with_source_run"),
+                         "weights_mem_gib": s.get("ptq/weights_mem_gib"),
                          "peak_inference_mem_gib": s.get("ptq/peak_inference_mem_gib"),
+                         "mem_ratio_vs_bf16": s.get("ptq/mem_ratio_vs_bf16"),
+                         "mem_measurement": s.get("ptq/mem_measurement",
+                                                  "v1: peak counter not reset after loading "
+                                                  "(upper bound of the inference peak)"),
                          "model_size_gb": s.get("ptq/model_size_gb"),
                          "questions_per_second": s.get("ptq/questions_per_second"),
                          "quantization_wall_time_s": s.get("ptq/quantization_wall_time_s"),
@@ -475,13 +482,15 @@ def latex_tables(ext, large, quant, cost, cal, mcn) -> dict:
 # ---------------------------------------------------------------------------
 
 def markdown_report(summary, ext, large, quant, mcn, leak, all_runs, info, notes: str,
-                    ece_check: list, examples: dict) -> str:
+                    ece_check: list, examples: dict, node_hours: float | None = None) -> str:
     L = ["# Revision R2 report", ""]
     L += ["## Summary of new runs", "",
           "| Run | Acc % [95% CI] | Macro-F1 % [95% CI] | ECE | Brier | NLL | Ties % | Precision | GPU-h |",
           "|---|---|---|---|---|---|---|---|---|"]
     for _, r in summary.iterrows():
-        prec = r["train_precision"] or r["inference_precision"]
+        # quantized runs: the precision that matters is the one used at inference
+        prec = (r["inference_precision"] if "_ptq-" in r["run_name"]
+                else r["train_precision"] or r["inference_precision"])
         gh = "n/a" if r["gpu_hours"] is None or pd.isna(r["gpu_hours"]) else f"{r['gpu_hours']:.2f}"
         L.append(f"| {r['run_name']} | {fmt_ci(r['accuracy'], r['acc_ci_lo'], r['acc_ci_hi'])} | "
                  f"{fmt_ci(r['macro_f1'], r['f1_ci_lo'], r['f1_ci_hi'])} | {r['ece']:.3f} | "
@@ -512,13 +521,20 @@ def markdown_report(summary, ext, large, quant, mcn, leak, all_runs, info, notes
         L.append("No large-model run finished.")
     L += ["", "## Post-training quantization", ""]
     if len(quant):
-        L += ["| Source | Variant | Acc % [95% CI] | Macro-F1 % | Peak mem GiB | Size GB | Questions/s | Packed weights verified |",
-              "|---|---|---|---|---|---|---|---|"]
+        L += ["| Source | Variant | Acc % [95% CI] | Macro-F1 % | Same answer as bf16 % | Weights GiB | Peak mem GiB | Size GB | Questions/s | Quantization s | Packed weights verified |",
+              "|---|---|---|---|---|---|---|---|---|---|---|"]
         for _, r in quant.iterrows():
             g = lambda k: "" if r.get(k) is None or pd.isna(r.get(k)) else r.get(k)
+            agree = "" if g("agreement_with_source_run") == "" else pct(r["agreement_with_source_run"])
             L.append(f"| {r['source_run']} | {r['variant']} | {fmt_ci(r['accuracy'], r['acc_ci_lo'], r['acc_ci_hi'])} | "
-                     f"{pct(r['macro_f1'])} | {g('peak_inference_mem_gib')} | {g('model_size_gb')} | "
-                     f"{g('questions_per_second')} | {g('packed_weights_verified')} |")
+                     f"{pct(r['macro_f1'])} | {agree} | {g('weights_mem_gib')} | "
+                     f"{g('peak_inference_mem_gib')} | {g('model_size_gb')} | "
+                     f"{g('questions_per_second')} | {g('quantization_wall_time_s')} | "
+                     f"{g('packed_weights_verified')} |")
+        L += ["", "Weights = GPU memory allocated after loading; peak = highest allocation during "
+                  "inference on the full test set (batch 16, one A10G). Size = files on disk. "
+                  "The bf16 row is the merged checkpoint evaluated in the quantization environment; "
+                  "\"Same answer as bf16\" compares predictions with the July run question by question."]
     else:
         L.append("No quantization run finished.")
     L += ["", "## McNemar tests", "", "| Contrast | Run A | Run B | dAcc % | A only / B only correct | p |", "|---|---|---|---|---|---|"]
@@ -530,16 +546,28 @@ def markdown_report(summary, ext, large, quant, mcn, leak, all_runs, info, notes
         shown = "missing" if value is None else f"{value:.4f}"
         L.append(f"- {name}: ECE {shown} (reference {ref}) - {'OK' if ok else 'MISMATCH'}")
     finished_h = sum((rec["summary"].get("cost/wall_time_s") or 0) for rec in info.values()) / 3600
-    all_h = sum(r["runtime_s"] for r in all_runs) / 3600
     failed = [r for r in all_runs if r["state"] != "finished"]
+    finished_names = {r["name"] for r in all_runs if r["state"] == "finished"}
+    counts = {}
+    for r in failed:
+        counts[r["name"]] = counts.get(r["name"], 0) + 1
+    failed_txt = "; ".join(
+        f"{name} x{n} ({'superseded by a finished run' if name in finished_names else 'no finished run'})"
+        for name, n in sorted(counts.items())) or "none"
     L += ["", "## Compute", "",
-          f"- W&B runs tagged {R2_TAG}: {len(all_runs)} ({len(failed)} not finished: "
-          f"{', '.join(sorted({r['name'] for r in failed})) or 'none'}).",
-          f"- Node time inside finished runs: {finished_h:.2f} h; inside all attempts (W&B runtime, "
-          f"including failed ones): {all_h:.2f} h = {all_h * GPUS_PER_NODE:.1f} GPU-hours on a 4-GPU node.",
-          f"- Estimated cost of that node time at {NODE_PRICE_USD_PER_HOUR} USD/h (g5.12xlarge on-demand "
-          f"list price, an assumption): {all_h * NODE_PRICE_USD_PER_HOUR:.0f} USD. Node boot, model "
-          "download and job overhead outside the W&B runs are not included here; see the notes below."]
+          f"- W&B runs tagged {R2_TAG}: {len(all_runs)}, of which {len(all_runs) - len(failed)} finished. "
+          f"Failed attempts kept as evidence: {failed_txt}.",
+          f"- Wall time logged by the finished runs: {finished_h:.2f} h."]
+    if node_hours:
+        L += [f"- SLURM node time of all revision jobs, including failed ones and model downloads "
+              f"(sacct): {node_hours:.2f} h = {node_hours * GPUS_PER_NODE:.1f} GPU-hours on a 4-GPU node.",
+              f"- Estimated cost at {NODE_PRICE_USD_PER_HOUR} USD/h (g5.12xlarge on-demand list price, "
+              f"an assumption): {node_hours * NODE_PRICE_USD_PER_HOUR:.0f} USD. Node boot and idle time "
+              "between jobs are not included."]
+    else:
+        L += [f"- Estimated cost of that time at {NODE_PRICE_USD_PER_HOUR} USD/h (g5.12xlarge on-demand "
+              f"list price, an assumption): {finished_h * NODE_PRICE_USD_PER_HOUR:.0f} USD, excluding "
+              "failed attempts, model downloads and node boot."]
     L += ["", "## Environment equivalence (quantization env vs published env)", ""]
     eq = [r["equivalence"] for r in all_runs if r.get("equivalence")]
     if eq:
@@ -567,9 +595,14 @@ def main():
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--no_wandb", action="store_true",
                         help="Offline test: old prediction files only, nothing logged.")
+    parser.add_argument("--preview", action="store_true",
+                        help="Read the revision-r2 runs from W&B and build everything, but "
+                             "create no W&B run (use with --keep_dir to inspect the files).")
     parser.add_argument("--predictions_dir", default=PREDICTIONS_DIR)
     parser.add_argument("--notes_file", default=None,
                         help="Markdown with deviations, outcomes and the storage report.")
+    parser.add_argument("--node_hours", type=float, default=None,
+                        help="SLURM node time of all revision jobs (sacct), for the cost estimate.")
     parser.add_argument("--keep_dir", default=None,
                         help="Testing only: copy the generated files here before cleanup.")
     args = parser.parse_args()
@@ -619,7 +652,7 @@ def main():
 
         notes = open(args.notes_file, encoding="utf-8").read() if args.notes_file else ""
         report_md = markdown_report(summary, ext, large, quant, mcn, leak, all_runs, info,
-                                    notes, ece_check, examples)
+                                    notes, ece_check, examples, node_hours=args.node_hours)
 
         res_dir = os.path.join(tmp, "results")
         os.makedirs(res_dir)
@@ -655,9 +688,10 @@ def main():
             shutil.copytree(res_dir, args.keep_dir, dirs_exist_ok=True)
             shutil.copytree(fig_dir, os.path.join(args.keep_dir, "figures"), dirs_exist_ok=True)
 
-        if args.no_wandb:
-            print(report_md[:3000])
-            print(f"\n[offline test] tables: {sorted(os.listdir(res_dir))}; figures: {len(figures)}")
+        if args.no_wandb or args.preview:
+            print(report_md if args.preview else report_md[:3000])
+            print(f"\n[{'preview' if args.preview else 'offline test'}] tables: "
+                  f"{sorted(os.listdir(res_dir))}; figures: {len(figures)}")
             return
 
         import wandb
